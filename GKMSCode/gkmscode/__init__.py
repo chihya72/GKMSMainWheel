@@ -139,10 +139,18 @@ def encode(kind, doc, *, note=None, version=None, keys=None, root=None):
     if kind not in KINDS:
         raise CodeError(f"不认识的码种类：{kind}")
     note = _note_ok(note)
-    D = dictionary.load(version, root)
     keys = (keys or load_keys()) if kind in SEALED else None
     want = razor(kind, doc)
-    text = _write(kind, want, D, keys, note)
+    if version is None:
+        text = None
+        for v in dictionary.versions(root):
+            got = _write(kind, want, dictionary.load(v, root), keys, note)
+            if text is None or len(got) < len(text):
+                text = got
+        if text is None:
+            dictionary.load(None, root)
+    else:
+        text = _write(kind, want, dictionary.load(version, root), keys, note)
     got = decode(text, keys=keys, root=root)
     if canonical(got["doc"]) != canonical(want) or got["note"] != (note or None):
         raise CodeError("编码自检没通过：这份内容还原不回来")
