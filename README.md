@@ -9,6 +9,7 @@ Ver1.1 Auferstehung
 | `GakumasCLI/` | 考试引擎、C++ 原生核心 |
 | `GKMSPS/` | 培育模拟器 |
 | `GKMSUINet/` | 出牌网络 |
+| `GKMSCode/` | 统一分享码与它的字典（[简介](GKMSCode/README.md)） |
 
 ## 本次更新（Ver1.1）
 
@@ -51,6 +52,7 @@ GKMSUINet 的训练与导出另需 `torch`、`onnxruntime`。
 ```
 python -B -m GKMSPS.ps.cli play GKMSPS/examples/formation.json
 python -B -m GKMSPS.ps.cli auto GKMSPS/examples/formation.json --engine
+python -B -m GKMSCode.gkmscode decode GkmscodeABomcTdkUS
 pip install pytest
 python -m pytest -q tests
 ```
