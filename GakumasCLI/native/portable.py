@@ -114,11 +114,57 @@ class Encoder:
         self.refs = refmap.by_id if refmap is not None else {}
         self.cards = cards or {}
 
+    def _reference(self, v):
+        r = self.refs.get(id(v))
+        if r is None and isinstance(v, dict):
+            r = self.cards.get(id(v))
+        return r
+
+    @staticmethod
+    def _record_keys(v):
+        if not isinstance(v, OMap) and all(isinstance(k, str) and k.isidentifier() for k in v):
+            return sorted(v)
+        return None
+
+    def _set_items(self, v):
+        items = []
+        for x in v:
+            buf = bytearray()
+            self.enc(x, buf)
+            items.append(bytes(buf))
+        items.sort()
+        return items
+
+    def tagged(self, v):
+        """The decoded portable value for layout.pack, without an intermediate byte stream."""
+        if isinstance(v, (dict, list)):
+            ref = self._reference(v)
+            if ref is not None:
+                if not ref.isascii():
+                    ref.encode("utf-8")
+                return ("$ref", ref)
+        if isinstance(v, dict):
+            keys = self._record_keys(v)
+            if keys is not None:
+                return ("$rec", [(k, self.tagged(v[k])) for k in keys])
+            return ("$map", [(self.tagged(k), self.tagged(x)) for k, x in v.items()])
+        if isinstance(v, (list, tuple)):
+            return [self.tagged(x) for x in v]
+        if isinstance(v, (set, frozenset)):
+            return ("$set", [decode(b)[0] for b in self._set_items(v)])
+        if type(v) is str:
+            if not v.isascii():
+                v.encode("utf-8")
+            return v
+        if v is None or type(v) in (bool, int, float):
+            return v
+        buf = bytearray()
+        self.enc(v, buf)
+        return decode(buf)[0]
+
     def enc(self, v, out: bytearray):
         if isinstance(v, (dict, list)):
-            r = self.refs.get(id(v))
-            if r is None and isinstance(v, dict):
-                r = self.cards.get(id(v))
+            r = self._reference(v)
             if r is not None:
                 out.append(T_REF)
                 b = r.encode("utf-8")
@@ -148,10 +194,11 @@ class Encoder:
             for x in v:
                 self.enc(x, out)
         elif isinstance(v, dict):
-            if not isinstance(v, OMap) and all(isinstance(k, str) and k.isidentifier() for k in v):
+            keys = self._record_keys(v)
+            if keys is not None:
                 out.append(T_REC)
                 _varint(len(v), out)
-                for k in sorted(v):
+                for k in keys:
                     b = k.encode("utf-8")
                     _varint(len(b), out)
                     out += b
@@ -163,12 +210,7 @@ class Encoder:
                     self.enc(k, out)
                     self.enc(x, out)
         elif isinstance(v, (set, frozenset)):
-            items = []
-            for x in v:
-                tmp = bytearray()
-                self.enc(x, tmp)
-                items.append(bytes(tmp))
-            items.sort()
+            items = self._set_items(v)
             out.append(T_SET)
             _varint(len(items), out)
             for b in items:

@@ -3,6 +3,7 @@
 """H.I.F live link: follow one round of the user's own game."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import Counter
@@ -86,6 +87,9 @@ from GakumasCLI.produce.produce_effects import SELECTION_STAR_LINE as SELECTION_
 
 def hif_round_budget(loadout):
     """(open_seconds, score_cap) for a H.I.F loadout document."""
+    if (loadout or {}).get("scenario") == "tops":
+        from GakumasCLI.scenario import tops
+        return tops.round_budget(loadout)
     produce_id = str((loadout or {}).get("produce_id") or "produce-008")
     from GakumasCLI.scenario import nia
     if nia.is_nia(produce_id):
@@ -166,6 +170,27 @@ def same_copy(session, a, b):
         return False
     ids = [(c.get("produce_card_id"), int(c.get("current_upgrade_count") or 0)) for c in hand]
     return ids[:i] + ids[i + 1:] == ids[:j] + ids[j + 1:]
+
+
+def same_picks(session, observed, predicted):
+    """each picker's picked cards, ``observed`` and ``predicted`` (card numbers per picker), alike card for card in
+    everything but their number and guid -- the plan's own pick taken with another copy, as same_copy is for a play.
+    """
+    if len(observed) != len(predicted):
+        return False
+    cards = {}
+    for zone in ("hand", "deck", "grave", "lost", "hold"):
+        for card in getattr(session.deck, zone, None) or ():
+            cards[card.get("number")] = card
+    key = lambda card: json.dumps({k: v for k, v in card.items() if k not in ("number", "guid")},   # noqa: E731
+                                  sort_keys=True, default=str)
+    for seen, wanted in zip(observed, predicted):
+        seen, wanted = list(seen or ()), list(wanted or ())
+        if len(seen) != len(wanted) or any(n not in cards for n in seen + wanted):
+            return False
+        if sorted(key(cards[n]) for n in seen) != sorted(key(cards[n]) for n in wanted):
+            return False
+    return True
 
 
 def resolve_action(session, action):
@@ -267,6 +292,50 @@ def route_after(route, plays):
     return len(route or ())
 
 
+def _hand_select(master, effect_id):
+    """``effect_id`` moves a card the player chooses in a picker (pickRangeType SELECT) to the hand."""
+    e = (getattr(master, "effects", None) or {}).get(effect_id) or {}
+    pos = str((e.get("movePositionType") or {}).get("name") or "")
+    pick = str((e.get("pickRangeType") or {}).get("name") or "")
+    return pos.endswith("_HAND") and pick.endswith("_SELECT")
+
+
+def _pick_trigger_spent(probe, master, memo):
+    """per held trigger whose effects include a hand pick (_hand_select), how often it has fired (spent_total summed over
+    its slots), keyed by its enchant and those effects; {} when none is held."""
+    out = Counter()
+    for t in getattr(probe.state, "trigger_effect_states", None) or ():
+        key = tuple(t.get("effect_ids") or ())
+        if key not in memo:
+            memo[key] = tuple(e for e in key if _hand_select(master, e))
+        if memo[key]:
+            out[(t.get("enchant_id"), memo[key])] += int(t.get("spent_total") or 0)
+    return out
+
+
+def _queue_len(probe):
+    """the picks queued on ``probe`` (a native session's mirror of its core queue, else the state's)."""
+    queue = getattr(probe, "_queue", None)
+    if queue is None:
+        queue = getattr(probe.state, "select_index_queue", None)
+    return len(queue or ())
+
+
+def _drink_hand_picks(probe, master, action):
+    """a drink's hand-pick effects (初星黒酢 「山札か捨札にあるスキルカードを選択し、手札に移動」) when the drink is taken with the hand full -- the
+    client asks for the pick and moves nothing (core_effects.h apply_card_move)."""
+    if action[0] != "drink" or len(probe.deck.hand) < int(getattr(probe.deck, "hand_limit", 0) or 0):
+        return ()
+    index = int(action[1])
+    drinks = getattr(probe, "drinks", None) or ()
+    if not 0 <= index < len(drinks):
+        return ()
+    row = (getattr(master, "drinks", None) or {}).get(drinks[index]) or {}
+    table = getattr(master, "drink_effects", None) or {}
+    effects = [(table.get(k) or {}).get("produceExamEffectId") for k in row.get("produceDrinkEffectIds") or ()]
+    return tuple(e for e in effects if e and _hand_select(master, e))
+
+
 def route_table(session, route):
     """The plan as the panel shows it: one row per turn with the hand at turn
     start, each action's text and gain, and the state after the turn.
@@ -275,6 +344,9 @@ def route_table(session, route):
     if getattr(probe.deck, "select_choices", None) is None:
         probe.deck.select_choices = []
     seen = len(probe.deck.select_choices)
+    master = getattr(probe, "master", None)
+    memo = {}
+    watch = bool(_pick_trigger_spent(probe, master, memo))
     split = callable(getattr(probe, "split_sources", None))
     rows, turn = [], None
     index = -1
@@ -295,6 +367,9 @@ def route_table(session, route):
                          "actions": []})
         before = probe.state.score
         text = action_text(probe, action)
+        spent = _pick_trigger_spent(probe, master, memo) if watch else None
+        drink_picks = _drink_hand_picks(probe, master, action)
+        queued = _queue_len(probe)
         if split:
             probe._split(True)
         probe.step(action, observe=False)
@@ -304,9 +379,24 @@ def route_table(session, route):
         if split:
             entry["sources"] = probe.split_sources()
             probe._split(False)
+        picked = set()
         if len(probe.deck.select_choices) > seen:
             entry["select"] = [dict(c) for c in probe.deck.select_choices[seen:]]
             seen = len(probe.deck.select_choices)
+            picked = {c.get("effect_id") for c in entry["select"]}
+        shown = []
+        if _queue_len(probe) < queued:
+            pass
+        elif drink_picks:
+            shown = [{"effect_id": e, "source": "drink"} for e in drink_picks if e not in picked]
+        if spent is not None and _queue_len(probe) >= queued:
+            after = _pick_trigger_spent(probe, master, memo)
+            for (enchant, effects), n in after.items():
+                if n > spent.get((enchant, effects), 0):
+                    shown += [{"effect_id": e, "source": "trigger", "enchant_id": enchant}
+                              for e in effects if e not in picked]
+        if shown:
+            entry["shown_picks"] = shown
         rows[-1]["actions"].append(entry)
         rows[-1].update(score=probe.state.score, stamina=probe.state.stamina,
                         block=probe.state.block)
@@ -577,11 +667,12 @@ class LiveRound:
             tl_extra["tail_turns"] = int(tail_turns)
         self._last_sweep = None
         if pool is None:
+            shape = _route_search().job_run_shape({"loadout": self.loadout or {}})
             path, best, steps = _search_paths(session, None, nrpa_seconds=seconds,
                                               tail_seconds=tail_seconds,
                                               seed=seed0, prior=self.prior,
                                               from_scratch=True, restarts=restarts,
-                                              stabilization=self.stabilization, **tl_extra)
+                                              stabilization=self.stabilization, **tl_extra, **shape)
             seed_results = [{"seed": seed0, "best": best, "status": "ok"}]
         else:
             if self.loadout is not None:
@@ -811,7 +902,7 @@ class LiveRound:
             if str(session.config.segment_type).startswith("Lesson") and rules_here is None:
                 for outcome in candidates:
                     outcome["_rank"] = _route_search().lesson_rank(session, outcome["path"], outcome["best"])
-                candidates.sort(key=lambda o: (-_route_search()._value(o), -o["_rank"][-1], o["path"], o["seed"]))
+                candidates.sort(key=lambda o: (-_route_search()._value(o), [-x for x in o["_rank"][1:]], o["path"], o["seed"]))
             else:
                 candidates.sort(key=lambda o: (-_route_search()._value(o), o["path"], o["seed"]))
             for outcome in candidates:
@@ -993,6 +1084,7 @@ class LiveRound:
         if expected is not None and resolved != expected and same_copy(self.session, resolved, expected):
             copy_of, resolved = list(resolved), expected
         expected_pick = None
+        pick_copy = None
         if expected is not None:
             position = len(self._plays_only(self.executed[self.plan["from_action_index"]:]))
             for row in self.plan["table"]:
@@ -1020,7 +1112,9 @@ class LiveRound:
                 candidates = entry.get("candidate_numbers") or []
                 observed_numbers.append([candidates[i] for i in pick[1] if 0 <= i < len(candidates)])
             predicted_numbers = [entry.get("picked_numbers") for entry in expected_pick]
-            if observed_numbers != predicted_numbers:
+            if observed_numbers != predicted_numbers and same_picks(self.session, observed_numbers, predicted_numbers):
+                pick_copy = {"observed": observed_numbers, "predicted": predicted_numbers}
+            elif observed_numbers != predicted_numbers:
                 self.ledger.append(self._row(turn, "select", "select", predicted_numbers,
                                              observed_numbers, action_index=index, hard=False))
                 deviated = True
@@ -1028,6 +1122,8 @@ class LiveRound:
                   "applied": True, "deviated": deviated}
         if copy_of is not None:
             record["copy_of"] = copy_of
+        if pick_copy is not None:
+            record["pick_copy"] = pick_copy
         self.observations.append(record)
         if state:
             self.compare(state)

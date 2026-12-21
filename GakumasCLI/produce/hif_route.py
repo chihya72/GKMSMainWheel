@@ -14,6 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 import GakumasCLI.produce.produce_effects as pe   # noqa: E402
+import GakumasCLI.produce.attr_control as AC   # noqa: E402
 from GakumasCLI.produce.produce_ledger import STEP_TYPE   # noqa: E402
 
 ATTRS = ("vocal", "dance", "visual")
@@ -155,11 +156,10 @@ class State:
     def __init__(self, v, counts, abil, deck):
         self.v, self.counts, self.abil, self.deck = dict(v), dict(counts), abil, deck
         self.log, self.aud = [], {}
-        self.opp = 0.0
 
     def copy(self):
         s = State(self.v, self.counts, self.abil, self.deck)
-        s.log, s.aud, s.opp = list(self.log), dict(self.aud), self.opp
+        s.log, s.aud = list(self.log), dict(self.aud)
         return s
 
 
@@ -268,6 +268,7 @@ def do_step(s, produce_id, step, row, choice, world, shares=None, track=None):
                 tot = lsum(max(1.0, v[k]) ** SHARE_POWER for k in ATTRS)
                 shares = [max(1.0, v[k]) ** SHARE_POWER / tot for k in ATTRS]
             base = selection_reward(a["growth"][0], a["growth"][1], shares)
+            s.aud[c[0]]["reward"] = (a["growth"][1], tuple(shares), tuple(1 + v["g_" + k] / 1000 for k in ATTRS))
             for i, k in enumerate(ATTRS):
                 _add(s, k, base[i] + base[i] * v["g_" + k] // 1000)
         _add(s, "star", a["star"])
@@ -500,6 +501,16 @@ class WeightedRef:
         return getattr(self.inner, name)
 
 
+RANK_UNIT = 1_000_000
+NEXT_SCALE = 10_000 * RANK_UNIT
+FLOOR_CAP = 9_000
+
+
+def shown_rating(x):
+    """a planning value without its order terms (what the card shows)."""
+    return None if x is None else x - RANK_UNIT * round(x / RANK_UNIT)
+
+
 def selection_gains(world):
     """the player's own median 本戦 gains from its start to each audition ({audition_mid1 / audition_final: {vocal, dance,
     visual, star}}), over every recorded 本戦 with both auditions; None without one.
@@ -564,11 +575,12 @@ def template_ref(world, idol, star_permil=500, pack=None, produce_id="produce-00
     return TemplateRef(rr, world.cat, star_permil, gains, idol)
 
 
-def value(s, produce_id, ref, margin=0):
-    """The rating of a state; `margin` plays the 本戦 auditions with that many points fewer in every
-    parameter (the planning objective: a route resting on a parameter just above a shortfall
-    baseline loses its value when the unmodelled flows come out lower)."""
-    v = s.v
+def value(s, produce_id, ref, margin=0, end=None):
+    """The rating of a state; `margin` plays the 本戦 auditions with that many points fewer in every parameter (the
+    planning objective: a route resting on a parameter just above a shortfall baseline loses its value when the
+    unmodelled flows come out lower).
+    """
+    v = dict(s.v, **end) if end else s.v
     if produce_id == "produce-007":
         return ref.after_selection({k: v[k] - (margin if k in ATTRS else 0) for k in v})
     a1 = dict(s.aud.get("audition_mid1") or {k: v[k] for k in ATTRS + ("star",)})
@@ -577,10 +589,6 @@ def value(s, produce_id, ref, margin=0):
         for k in ATTRS:
             a[k] -= margin
     return ref.rating_at(a1, a1["star"], a2, a2["star"])
-
-
-OPPORTUNITY_V1 = {"pp_per_100": {"produce-007": 100.0, "produce-008": 500.0},
-                  "choice": {"produce-008|event_activity": 450.0}}
 
 
 # -- plan ---------------------------------------------------------------------------------------
@@ -596,9 +604,12 @@ def step_with_exo(t, p, step, row, ch, world, shares, exo):
 class Planner:
     """Routes over the steps `todo` of one produce from state s0 (the rest of the produce as recorded)."""
 
-    def __init__(self, p, world, ref, s0, todo, shares, exo, margin=0, keep=None, opportunity=None):
+    def __init__(self, p, world, ref, s0, todo, shares, exo, margin=0, keep=None, floors=None,
+                 auto_split=False, after=None):
         self.p, self.world, self.ref, self.s0, self.todo, self.margin = p, world, ref, s0, todo, margin
-        self.opportunity = opportunity
+        self.floors = floors or None
+        self.auto_split = bool(auto_split) and p.get("produce_id") == "produce-007"
+        self.after = {k: float((after or {}).get(k, 0) or 0) for k in ATTRS}
         self.shares, self.exo, self.sched = shares, exo, schedule(p)
         self.cands = {st: [STEP_TYPE.get(t, t) for t in self.sched[st].get("step_types") or []] for st in todo}
         for st, ch in (keep or {}).items():
@@ -607,22 +618,97 @@ class Planner:
         self.held = {st for st, ch in (keep or {}).items() if self.cands.get(st) == [ch]}
         self.cache = {}
         self.crit = audition_configs(p, world)
+        self.next_name, self.next_step, self.next_crit = None, None, None
+        for st in todo:
+            name = next((parse_choice(c)[0] for c in self.cands[st] if parse_choice(c)[0].startswith("audition_")), None)
+            if name:
+                cfg = self.crit.get(name)
+                crit = world.cat.criteria(cfg) if cfg else None
+                self.next_name, self.next_step = name, st
+                self.next_crit = {k: crit.get(i + 1) for i, k in enumerate(ATTRS)} if crit else None
+                break
+        self.movable = [parse_choice(c)[0] for st in todo for c in self.cands[st][:1]
+                        if parse_choice(c)[0] in AC.SELECTION_REWARD]
 
-    def value(self, s):
-        """The planning objective: the rating with the margin, less the 選抜 auditions' △ tie-break."""
-        val = value(s, self.p["produce_id"], self.ref, self.margin) + s.opp
+    def rewards(self, s):
+        """the R parts of the 選抜 auditions still ahead in state ``s`` (attr_control.allocate's rows)."""
+        return [(name, s.aud[name]["reward"][0], s.aud[name]["reward"][1], s.aud[name]["reward"][2])
+                for name in self.movable if (s.aud.get(name) or {}).get("reward")]
+
+    def end(self, s, margin=None):
+        """the parameters at the end -- a 選抜's (自动控分 on: its auditions' shares moved toward the lines + ``margin``), a
+        本戦's -- and the allocation (or None)."""
+        v = {k: s.v[k] for k in ATTRS}
+        if self.p["produce_id"] == "produce-008":
+            return v, None
+        if not (self.auto_split and self.floors):
+            return v, None
+        m = self.margin if margin is None else margin
+        lines = {k: (max(1.0, x - self.after[k]) + m if x else 0) for k, x in self.floors.items()}
+        alloc = AC.allocate(v, self.rewards(s), lines, limit=s.v.get("limit"))
+        return alloc["end"], alloc
+
+    def final(self, end):
+        """the parameters the 控属性 is judged on: ``end`` (Planner.end) plus a 選抜's projected 本戦 gains."""
+        return {k: end[k] + self.after[k] for k in ATTRS}
+
+    def order(self, s, end):
+        """the objective's terms above the rating, in RANK_UNITs (shown_rating takes them off)."""
+        out = 0
+        if self.next_crit:
+            a = s.aud.get(self.next_name)
+            level, short, gap = AC.next_level(a if a is not None else s.v, self.next_crit, self.margin)
+            out += AC.next_units(level, short, gap) * NEXT_SCALE
+        if self.floors:
+            fin = self.final(end)
+            miss = sum(AC.floors_short({k: fin[k] - self.margin for k in ATTRS}, self.floors).values())
+            out -= min(FLOOR_CAP, math.ceil(miss)) * RANK_UNIT
+        return out
+
+    def rating(self, s, margin=None):
+        """The rating (no order terms) -- a 選抜 under 自动控分 at its moved end."""
+        m = self.margin if margin is None else margin
+        end, alloc = self.end(s, m)
+        return value(s, self.p["produce_id"], self.ref, m, end=end if alloc else None)
+
+    def value(self, s, rating_only=False):
+        """The planning objective: the nearest audition's 審査基準, then the 控属性, then the rating with the margin, less the
+        選抜 auditions' △ tie-break.
+        """
+        end, alloc = self.end(s)
+        val = value(s, self.p["produce_id"], self.ref, self.margin, end=end if alloc else None)
         short = triangle_penalty(s, self.p["produce_id"], self.crit, self.world, self.margin)
-        return val - TRIANGLE_POINTS * short * 10 if short else val
+        val = val - TRIANGLE_POINTS * short * 10 if short else val
+        if rating_only or not (self.next_crit or self.floors):
+            return val
+        return val + self.order(s, end)
+
+    def next_check(self, s):
+        """the nearest audition on state ``s``: {audition, step, level, short, params, criteria} or None."""
+        if not self.next_crit:
+            return None
+        a = s.aud.get(self.next_name)
+        params = a if a is not None else s.v
+        level, short, _gap = AC.next_level(params, self.next_crit, self.margin)
+        return {"audition": self.next_name, "step": self.next_step, "level": level, "short": short,
+                "params": {k: round(params[k]) for k in ATTRS}, "criteria": dict(self.next_crit)}
+
+    def control(self, s):
+        """the 控属性's estimate on state ``s`` (attr_control.estimate) with its auto splits, or None."""
+        if not self.floors:
+            return None
+        end, alloc = self.end(s)
+        out = AC.estimate(self.final(end), self.floors)
+        out["at"] = ("本战结束（选拔结束 + 你以往本战的中位涨幅）" if any(self.after.values())
+                     else ("选拔结束" if self.p["produce_id"] == "produce-007" else "本战结束"))
+        if alloc is not None:
+            rows = self.rewards(s)
+            lines = {k: (max(1.0, x - self.after[k]) + self.margin if x else 0) for k, x in self.floors.items()}
+            out["auto_split"] = {name: AC.split_of(name, alloc, rows, lines) for name in alloc["moved"]}
+        return out
 
     def step(self, t, st, ch):
-        """step_with_exo, plus (with `opportunity`) the value of what the step hands out."""
-        pp0 = t.v.get("pp", 0)
         step_with_exo(t, self.p, st, self.sched[st], ch, self.world, self.shares, self.exo)
-        o = self.opportunity
-        if o:
-            pid = self.p["produce_id"]
-            t.opp += max(0.0, t.v.get("pp", 0) - pp0) / 100.0 * (o.get("pp_per_100") or {}).get(pid, 0.0)
-            t.opp += (o.get("choice") or {}).get(f"{pid}|{parse_choice(ch)[0]}", 0.0)
 
     def feasible(self, s, step, ch):
         c = parse_choice(ch)
@@ -647,8 +733,10 @@ class Planner:
         self.cache[key] = (self.value(s), s)
         return self.cache[key]
 
-    def beam(self, k):
-        """Per step, the k best states by rating for each whole stamina value."""
+    def beam(self, k, rating_only=False):
+        """Per step, the k best states by the objective (``rating_only``: by the rating alone) for each whole stamina
+        value.
+        """
         states = [(self.s0, {})]
         for st in self.todo:
             nxt = []
@@ -658,7 +746,7 @@ class Planner:
                         continue
                     t = s.copy()
                     self.step(t, st, ch)
-                    nxt.append((self.value(t), t, {**route, st: ch}))
+                    nxt.append((self.value(t, rating_only), t, {**route, st: ch}))
             groups = defaultdict(list)
             for val, t, route in nxt:
                 groups[int(t.v["stamina"])].append((val, t, route))
@@ -789,7 +877,7 @@ def full_rating(s, star_permil=500):
 
 
 def plan(world, uuid, from_step=None, ref=None, k=8, exo_from=None, margin=40, free_card_steps=False, hold=None,
-         opportunity=None, exam_ref=None, star_permil=500, attr_weight=None):
+         exam_ref=None, star_permil=500, attr_weight=None, attr_floor=0, auto_split=False):
     """The `plan` command (module docstring)."""
     p = world.get(uuid)
     sched = schedule(p)
@@ -826,11 +914,15 @@ def plan(world, uuid, from_step=None, ref=None, k=8, exo_from=None, margin=40, f
     s0.log = []
     if attr_weight and any(float(attr_weight.get(a, 1.0)) != 1.0 for a in ("vo", "da", "vi")):
         r = WeightedRef(r, {k: s0.v[k] for k in ATTRS}, attr_weight)
+    floors = AC.floors_of(attr_floor)
+    shown = shown_rating
+    after = (selection_gains(world) or {}).get("audition_final") if floors and p["produce_id"] == "produce-007" else None
     recorded = {st: STEP_TYPE.get(sched[st].get("selected_step_type"), sched[st].get("selected_step_type"))
                 for st in todo}
     keep = {} if free_card_steps else {st: recorded[st] for st in todo if card_step(sched[st]) and recorded[st]}
     keep.update({st: ch for st, ch in (hold or {}).items() if st in todo and ch})
-    P = Planner(p, world, r, s0, todo, shares, exo, margin, keep, opportunity)
+    P = Planner(p, world, r, s0, todo, shares, exo, margin, keep, floors=floors, auto_split=auto_split,
+                after=after)
     full = p["produce_id"] == "produce-008" and any(st >= 9 for st in todo)
 
     def ahead(s, route):
@@ -845,8 +937,11 @@ def plan(world, uuid, from_step=None, ref=None, k=8, exo_from=None, margin=40, f
                 sum(1.0 - v / c for t in ts for v, c in t["short"].values() if c))
     rec_val, rec_s = P.run(recorded) if all(recorded.values()) else (None, None)
     seeds = P.beam(k) + ([recorded] if rec_val is not None else [])
+    ordered = bool(P.next_crit or P.floors)
+    if ordered:
+        seeds += P.beam(k, rating_only=True)
     best, best_val = None, None
-    for route in sorted(seeds, key=lambda rt: -(P.run(rt)[0] or -1e18))[:4]:
+    for route in sorted(seeds, key=lambda rt: -(P.run(rt)[0] or -1e18))[:6 if ordered else 4]:
         rt, val = P.improve(route)
         if val is not None and (best_val is None or val > best_val):
             best, best_val = rt, val
@@ -871,15 +966,21 @@ def plan(world, uuid, from_step=None, ref=None, k=8, exo_from=None, margin=40, f
                     if k2 is not None:
                         clear = {"short": k2[0], "shortfall": round(k2[1], 3), "rating": round(k2[2], 1),
                                  "route": [[x, rt2[x]] for x in todo if x > st]}
-                opts.append({"choice": ch, "best_rating": None if val is None else round(val, 1),
+                nxt = P.next_check(end_s) if end_s is not None else None
+                ctl = P.control(end_s) if end_s is not None and floors else None
+                opts.append({"choice": ch, "best_rating": None if val is None else round(shown(val), 1), "_val": val,
+                             "next": None if nxt is None else {"level": nxt["level"], "short": nxt["short"]},
+                             **({"floor_ok": bool(ctl and ctl["ok"])} if floors else {}),
                              "triangles": [t["audition"] for t in ahead(end_s, rt)] if end_s is not None else [],
                              "clear": clear,
                              "full_rating": full_rating(end_s, star_permil) if end_s is not None and full else None})
                 if val is not None and val > best_val + 1e-6 and better is None:
                     better = (rt, val)
-            top = max((o["best_rating"] for o in opts if o["best_rating"] is not None), default=None)
+            lead = max((o for o in opts if o["_val"] is not None), key=lambda o: o["_val"], default=None)
+            top = None if lead is None else lead["best_rating"]
             for o in opts:
                 o["vs_best"] = None if o["best_rating"] is None or top is None else round(o["best_rating"] - top, 1)
+                o.pop("_val", None)
             ftop = max((o["full_rating"] for o in opts if o.get("full_rating") is not None), default=None)
             for o in opts:
                 o["full_vs_best"] = None if o.get("full_rating") is None or ftop is None else o["full_rating"] - ftop
@@ -891,28 +992,28 @@ def plan(world, uuid, from_step=None, ref=None, k=8, exo_from=None, margin=40, f
         best, best_val = better
     end = lambda s: {x: round(s.v[x], 1) for x in ATTRS + ("star", "stamina", "pp")}   # noqa: E731
     best_s = P.run(best)[1]
-    nominal = lambda s: round(value(s, p["produce_id"], r), 1)   # noqa: E731
+    nominal = lambda s: round(P.rating(s, 0), 1)   # noqa: E731
     return {"uuid": p["uuid"], "produce": p["produce_id"], "idol": p.get("idol_card_id"), "from_step": first,
             "start": start_kind, "reference_本戦": r.p8["uuid"], "reference_idol": r.p8.get("idol_card_id"),
             "reference_rating": r.ref,
             "flows_ahead_from": None if exo_from == "none" else exo_p["uuid"],
             "margin": margin, "card_steps_held": sorted(keep),
             "plan": {"route": [[st, best[st]] for st in todo], "rating": nominal(best_s),
-                     "rating_with_margin": round(best_val, 1), "end": end(best_s),
-                     "opportunity": round(best_s.opp, 1) if opportunity else None,
+                     "rating_with_margin": round(shown(best_val), 1), "end": end(best_s),
                      "rating_full": full_rating(best_s, star_permil) if full else None},
             "recorded_route_model": None if rec_val is None else
             {"route": [[st, recorded[st]] for st in todo], "rating": nominal(rec_s),
-             "rating_with_margin": round(rec_val, 1), "end": end(rec_s)},
+             "rating_with_margin": round(shown(rec_val), 1), "end": end(rec_s)},
             "plan_minus_recorded": None if rec_val is None else round(nominal(best_s) - nominal(rec_s), 1),
-            "plan_minus_recorded_with_margin": None if rec_val is None else round(best_val - rec_val, 1),
+            "plan_minus_recorded_with_margin": None if rec_val is None else round(shown(best_val) - shown(rec_val), 1),
             "triangles": ahead(best_s, best), "held": {st: ch for st, ch in (hold or {}).items() if st in todo},
             "auditions": audition_checks(best_s, {n: world.cat.criteria(cfg) for n, cfg in P.crit.items()}, best, todo),
+            "next": P.next_check(best_s), "control": P.control(best_s),
             "decisions": decisions}
 
 
-def live_plan(world, uuid, step, *, memories=None, k=8, margin=40, hold=None, opportunity=None, exam_ref=None,
-              star_permil=500, attr_weight=None, template=True):
+def live_plan(world, uuid, step, *, memories=None, k=8, margin=40, hold=None, exam_ref=None,
+              star_permil=500, attr_weight=None, template=True, attr_floor=0, auto_split=False):
     """the route card of a produce in progress (the panel / website 日程, at each step): `plan` from the state before STEP
     with what a live record lacks filled in --
     """
@@ -929,8 +1030,8 @@ def live_plan(world, uuid, step, *, memories=None, k=8, margin=40, hold=None, op
     exo = max(others, key=lambda q: min(q.get("runs") or [""]))["uuid"] if others else "none"
     ref, kind = None, "own"
     if exam_ref is not None:
-        out = plan(world, uuid, step, None, k, exo, margin, hold=hold, opportunity=opportunity, exam_ref=exam_ref,
-                   star_permil=star_permil, attr_weight=attr_weight)
+        out = plan(world, uuid, step, None, k, exo, margin, hold=hold, exam_ref=exam_ref,
+                   star_permil=star_permil, attr_weight=attr_weight, attr_floor=attr_floor, auto_split=auto_split)
         out.update(reference_kind="own_deck", flows_ahead_from=None if exo == "none" else exo)
         return out
     try:
@@ -938,8 +1039,8 @@ def live_plan(world, uuid, step, *, memories=None, k=8, margin=40, hold=None, op
     except SystemExit:
         tref = template_ref(world, idol, star_permil, produce_id=pid) if template else None
         if tref is not None:
-            out = plan(world, uuid, step, None, k, exo, margin, hold=hold, opportunity=opportunity, exam_ref=tref,
-                       star_permil=star_permil, attr_weight=attr_weight)
+            out = plan(world, uuid, step, None, k, exo, margin, hold=hold, exam_ref=tref,
+                       star_permil=star_permil, attr_weight=attr_weight, attr_floor=attr_floor, auto_split=auto_split)
             out.update(reference_kind="template", flows_ahead_from=None if exo == "none" else exo,
                        template=tref.template)
             return out
@@ -961,8 +1062,8 @@ def live_plan(world, uuid, step, *, memories=None, k=8, margin=40, hold=None, op
                 break
         if ref is None:
             raise LookupError("no recorded 本戦 with both auditions to rate a route by")
-    out = plan(world, uuid, step, ref, k, exo, margin, hold=hold, opportunity=opportunity, star_permil=star_permil,
-               attr_weight=attr_weight)
+    out = plan(world, uuid, step, ref, k, exo, margin, hold=hold, star_permil=star_permil,
+               attr_weight=attr_weight, attr_floor=attr_floor, auto_split=auto_split)
     out.update(reference_kind=kind, flows_ahead_from=None if exo == "none" else exo)
     return out
 
@@ -983,8 +1084,7 @@ def main(argv):
         k = int(argv[argv.index("--beam") + 1]) if "--beam" in argv else 8
         exo = argv[argv.index("--exo") + 1] if "--exo" in argv else None
         margin = float(argv[argv.index("--margin") + 1]) if "--margin" in argv else 40
-        res = plan(world, argv[3], frm, ref, k, exo, margin, "--free-card-steps" in argv,
-                   opportunity=OPPORTUNITY_V1 if "--opportunity" in argv else None)
+        res = plan(world, argv[3], frm, ref, k, exo, margin, "--free-card-steps" in argv)
         json.dump(res, open(argv[4], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         print(json.dumps({x: res[x] for x in ("uuid", "reference_本戦", "reference_rating", "margin", "plan_minus_recorded",
                                               "plan_minus_recorded_with_margin")},

@@ -125,6 +125,18 @@ def zemi_marks(p):
     return school, [key(n) for n in gained]
 
 
+def zemi_changed(p):
+    """(changed_gained, change_count) of produce P -- the deck cards (keys) this produce's changes gave, in the order
+    they came, and how many changes it has made (授業 セレクトチェンジ, 幕間 チェンジ, a random change: a response that gives a card
+    an other id, or deletes a card and brings one) -- produce_plan's cards.change_cards and the gained deletes read
+    them."""
+    deck = {c.get("number"): c for c in p.deck()}
+    pid = p.progress.get("produce_id")
+    keys = [f"{deck[n].get('produce_card_id')}+{int(deck[n].get('upgrade_count') or 0)}"
+            for n in getattr(p, "change_gained", {}).get(pid, ()) if n in deck]
+    return list(dict.fromkeys(keys)), int(getattr(p, "change_count", {}).get(pid, 0))
+
+
 SUPPORT_ORIGINS = (3, "PRODUCE_RESOURCE_ORIGIN_TYPE_SUPPORT_CARD")
 
 
@@ -161,6 +173,8 @@ class _Produce(PL.Produce):
         self.card_origin = {}
         self.school_changes = {}
         self.rerolls = {}
+        self.change_gained = {}
+        self.change_count = {}
 
     def apply(self, common, carried=False):
         """``carried``: a Start / User/Get response, whose event list holds events fired earlier."""
@@ -170,16 +184,24 @@ class _Produce(PL.Produce):
         upd = (common or {}).get("updated_data") or {}
         deleted = (common or {}).get("deleted_data") or {}
         pid = self.progress.get("produce_id")
-        fresh = []
+        fresh, in_place = [], []
+        gone = {r.get("number") for r in deleted.get("user_produce_progress_produce_card_list") or []}
         for c in upd.get("user_produce_progress_produce_card_list") or []:
             n, cid = c.get("number"), c.get("produce_card_id")
             if c.get("origin_type") is not None:
                 self.card_origin[n] = c.get("origin_type")
+            if c.get("deleted"):
+                gone.add(n)
             seen = self.card_seen.get(n)
             if seen is None or seen[2] != cid:
                 self.card_seen[n] = (pid, None if carried else self.progress.get("step_number"), cid)
                 if not carried and not c.get("deleted"):
                     fresh.append(n)
+                    if seen is not None:
+                        in_place.append(n)
+        if not carried and (in_place or (fresh and gone & set(self.card_seen))):
+            self.change_gained.setdefault(pid, []).extend(in_place or [n for n in fresh if n not in gone])
+            self.change_count[pid] = self.change_count.get(pid, 0) + 1
         resolved = changes - set(self.effects)
         if resolved and fresh and not carried and (before_step is None or before_step in SCHOOL_STEPS):
             self.school_changes[pid] = self.school_changes.get(pid, 0) + 1
@@ -348,6 +370,7 @@ class Tracker:
                 kind = "card_offer" if types == {"card"} else "drink_offer"
                 return dict(base, kind=kind, source="effect", effect_type=PL.EFFECT_KIND.get(effect.get("type"), effect.get("type")),
                             produce_effect_id=effect.get("produce_effect_id"),
+                            origin_owner_id=effect.get("origin_owner_id"),
                             pick_min=int(effect.get("pick_count_min") or 0),
                             rerolls_left=int(prog.get("produce_card_remain_select_reroll_count") or 0)
                             if kind == "card_offer" else 0,
@@ -927,6 +950,7 @@ def jobs(pl, key, seeds, budget, start=0, options=None, search_seed=SEARCH_SEED)
     """One job per (stage, option or base, seed); options interleaved so a partial wave covers them all."""
     out = []
     alias = (pl.get("swap") or {}).get("alias") or {}
+    paired = pl.get("rebuild") is not None and any(options is None or o["label"] in options for o in pl["options"])
     for st in pl["stages"]:
         if st.get("swap"):
             queued = [o for o in pl["options"] if st["step_id"] in o["stages"] and alias.get(o["label"], o["label"]) == o["label"]
@@ -952,7 +976,7 @@ def jobs(pl, key, seeds, budget, start=0, options=None, search_seed=SEARCH_SEED)
             lo = apply_ops(st["loadout"], o["ops"])
             if lo is not None:
                 labels.append((o["label"], lo))
-        if len(labels) < 2:
+        if len(labels) < 2 and not paired:
             continue
         for i, s in enumerate(sd):
             for label, lo in labels:

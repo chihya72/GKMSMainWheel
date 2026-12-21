@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-S_MAXPATH, S_MAXCURVE = 160, 512
+S_MAXPATH, S_MAXCURVE = 480, 512
 
 
 class PriorTable(C.Structure):
@@ -57,10 +57,21 @@ _RT_MODE = {"forbid": 0, "require": 1, "first": 2, "prefer": 3, "cap": 4, "ms_ha
 _RT_TARGET = {"drink": 0, "end": 1, "play": 2, "none": 3}
 _RT_FIELD = {"score": 0, "stamina": 1, "block": 2, "lesson_buff": 3, "review": 4, "aggressive": 5,
              "full_power_point": 6, "lost_ssr": 7, "debuffs": 8,
-             "share_vocal": 9, "share_dance": 10, "share_visual": 11}
+             "share_vocal": 9, "share_dance": 10, "share_visual": 11,
+             "mission1": 12, "mission2": 13, "mission3": 14}
 _RT_FIELD_RULES = {"lost_ssr": 28, "debuffs": 28}
 _RT_TIMELINE_2 = ("ms_end", "share_vocal", "share_dance", "share_visual")
 _RT_TIMELINE_3 = ("ms_goal",)
+_RT_TIMELINE_4 = ("mission1", "mission2", "mission3")
+
+
+def _lesson_rule(session, seed):
+    """SearchParams.lesson_stamina: 0 no lesson, 1 a lesson's lines of one score by the stamina kept, 2 by the stamina
+    and then the turns left (policy_search.sooner_run)."""
+    if not str(getattr(getattr(session, "config", None), "segment_type", "")).startswith("Lesson"):
+        return 0
+    from GakumasCLI.scenario.policy_search import sooner_run
+    return 2 if sooner_run(session, seed) else 1
 
 
 def timeline_version(lib):
@@ -106,6 +117,8 @@ def rule_table(ruleset, index, exam_rules_version=None, timeline_version=None):
             raise ValueError("this core takes no 控分 rule (gk_timeline_version 2)")
         if r.get("mode") in _RT_TIMELINE_3 and int(timeline_version or 1) < 3:
             raise ValueError("this core takes no goal rule (gk_timeline_version 3)")
+        if r.get("field") in _RT_TIMELINE_4 and int(timeline_version or 1) < 4:
+            raise ValueError("this core reads no TOPS task (gk_timeline_version 4)")
         need = _RT_FIELD_RULES.get(r.get("field") or "")
         if need and int(exam_rules_version or 0) < need:
             raise ValueError(f"this core reads no '{r.get('field')}' milestone (exam rules {need})")
@@ -297,8 +310,7 @@ class NativeSearch:
                              persist_policy=int(bool(persist_policy)),
                              transitions=-1 if transitions is None else int(transitions),
                              deadline=-1.0 if deadline is None else float(deadline),
-                             lesson_stamina=int(str(getattr(getattr(session, "config", None), "segment_type", ""))
-                                                .startswith("Lesson")),
+                             lesson_stamina=_lesson_rule(session, seed),
                              pick_variants=max(0, int(pick_variants or 0)))
             r = SearchResult()
             t0 = time.perf_counter()

@@ -111,6 +111,7 @@ typedef struct CardRow {
     int32_t cost_type;
     int64_t cost_value;
     int32_t has_cost_value;
+    int32_t end_turn_lost;
     int64_t stamina;
     int32_t has_stamina;
     int64_t force;
@@ -226,6 +227,7 @@ typedef struct MasterDesc {
     int32_t n_pool32;
     const int64_t *pool64;
     int32_t n_pool64;
+    int32_t es_fix_deck_random;
     const int32_t *by_sid;
     int64_t es_param_buff_permil;
     int64_t es_param_buff_multiple_per_turn_permil;
@@ -303,5 +305,6 @@ typedef struct RoundDesc {
     int64_t cfg_pt;
     int64_t cfg_turn_pt[40];
     int32_t synchro;
+    int32_t keep_full_hand_order;
 } RoundDesc;  /* sizeof 680 */
 

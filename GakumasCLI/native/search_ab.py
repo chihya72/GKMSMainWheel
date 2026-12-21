@@ -11,12 +11,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import statistics
 import sys
+from inspect import signature
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -24,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 BASELINES = REPO / "GakumasCLI" / "produce" / "coverage_baselines.json"
 _KEYS = {"levels": int, "iterations": int, "stabilization": int, "repetition_limit": int, "seed": int,
          "persist_policy": lambda v: v.lower() in ("1", "true", "yes"), "variant": str}
+_RESULT_PARTS = ("scores", "transitions", "seconds", "failed")
 _W = {}
 
 
@@ -63,6 +67,11 @@ def file_exams(path):
     return out
 
 
+def _loadout_sha256(loadout):
+    data = json.dumps(loadout, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def _init(lib):
     from GakumasCLI.produce import produce_value as PV
     PV._init(lib)
@@ -70,23 +79,22 @@ def _init(lib):
 
 
 def _play(job):
-    group, key, seed, loadout, arms, budget = job
+    group, key, seed, loadout, digest, arms, budget = job
     scores, used, seconds, failed = {}, {}, {}, {}
-    for name, kw in arms:
-        kw = dict(kw)
-        search_seed = kw.pop("seed", 182)
+    for name, kw in arms.items():
         s, _ = _W["build"](_W["master"], json.loads(json.dumps(loadout)), seed=seed)
         try:
-            path, st = _W["ns"].policy_search(s, seed=search_seed, **budget, **kw)
+            path, st = _W["ns"].policy_search(s, **budget, **kw)
             if st["status"] != 0 or not path:
                 raise RuntimeError(f"status {st['status']}")
-            scores[name] = int(_W["sv"].replay_session(s, path).state.score)
-            used[name] = int(st.get("expansions") or 0)
-            seconds[name] = round(float(st.get("elapsed_seconds") or 0.0), 4)
+            score = int(_W["sv"].replay_session(s, path).state.score)
+            expansions = int(st.get("expansions") or 0)
+            elapsed = round(float(st.get("elapsed_seconds") or 0.0), 4)
+            scores[name], used[name], seconds[name] = score, expansions, elapsed
         except Exception as exc:  # noqa: BLE001
             failed[name] = str(exc)[:200]
-    return {"group": group, "key": key, "seed": seed, "scores": scores, "transitions": used, "seconds": seconds,
-            "failed": failed}
+    return {"group": group, "key": key, "seed": seed, "loadout_sha256": digest, "arms": arms, "budget": budget,
+            "scores": scores, "transitions": used, "seconds": seconds, "failed": failed}
 
 
 def sign_p(wins, losses):
@@ -104,25 +112,54 @@ def _median_ci(xs, n=2000, seed=0):
     return statistics.median(xs), meds[int(0.025 * n)], meds[int(0.975 * n) - 1]
 
 
+def _result_arms(row):
+    successful = set().union(*(row.get(part) or {} for part in _RESULT_PARTS[:-1]))
+    failed = (row.get("failed") or {}).keys()
+    if successful & failed:
+        raise ValueError(f"exam {row['key']!r}: arm both successful and failed: {sorted(successful & failed)}")
+    return successful | failed
+
+
 def joined(specs):
     """The rows of one or more OUT files; FILE@TAG renames that file's arms to ARM@TAG, rows meet by exam key."""
     rows = {}
     for spec in specs:
         path, tag = (spec.rsplit("@", 1) + [None])[:2] if "@" in spec else (spec, None)
-        for line in open(path, encoding="utf-8"):
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            ren = (lambda arm: f"{arm}@{tag}") if tag else (lambda arm: arm)
-            row = rows.setdefault(r["key"], {"group": r["group"], "key": r["key"], "seed": r["seed"],
-                                             "scores": {}, "transitions": {}, "seconds": {}, "failed": {}})
-            for part in ("scores", "transitions", "seconds", "failed"):
-                row[part].update({ren(arm): v for arm, v in (r.get(part) or {}).items()})
+        seen = set()
+        ren = (lambda arm: f"{arm}@{tag}") if tag else (lambda arm: arm)
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                key = r["key"]
+                if key in seen:
+                    raise ValueError(f"{path}: duplicate exam key {key!r}")
+                seen.add(key)
+                identity = {field: r[field] for field in ("group", "key", "seed")}
+                if "loadout_sha256" in r:
+                    digest = r["loadout_sha256"]
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ValueError(f"{path}: exam {key!r} has an invalid loadout_sha256")
+                    identity["loadout_sha256"] = digest
+                row = rows.setdefault(key, {**identity, **{part: {} for part in _RESULT_PARTS}})
+                for field in ("group", "seed", "loadout_sha256"):
+                    if row.get(field) != identity.get(field):
+                        raise ValueError(f"{path}: exam {key!r} has incompatible {field}")
+                duplicate = {ren(arm) for arm in _result_arms(r)} & _result_arms(row)
+                if duplicate:
+                    raise ValueError(f"{path}: exam {key!r} has duplicate arms {sorted(duplicate)}")
+                for part in _RESULT_PARTS:
+                    row[part].update({ren(arm): v for arm, v in (r.get(part) or {}).items()})
     return list(rows.values())
 
 
 def summarize(rows, ref=None, out=sys.stdout):
     arms = list(dict.fromkeys(a for r in rows for a in r["scores"]))
+    if ref is not None and ref not in arms:
+        raise ValueError(f"reference arm {ref!r} has no scored games")
+    if any("loadout_sha256" not in r for r in rows):
+        print("legacy rows: loadouts cannot be verified (no loadout_sha256)", file=out)
     if not arms:
         print("no scored games", file=out)
         return
@@ -176,24 +213,63 @@ def main(argv=None):
         ap.error("at least two --arm")
     if a.transitions is None and a.deadline is None:
         ap.error("--transitions or --deadline")
-    arms = [parse_arm(x) for x in a.arm]
+    arms = dict(parse_arm(x) for x in a.arm)
+    if len(arms) != len(a.arm):
+        ap.error("duplicate arm names")
+    if a.ref is not None and a.ref not in arms:
+        ap.error(f"unknown reference arm {a.ref!r}")
+    from GakumasCLI.native.native_search import NativeSearch
+    parameters = signature(NativeSearch.policy_search).parameters
+    defaults = {key: parameters[key].default for key in _KEYS}
+    arms = {name: {**defaults, **kw} for name, kw in arms.items()}
     budget = {"transitions": a.transitions} if a.transitions is not None else {"deadline": a.deadline}
     exams = file_exams(a.loadouts) if a.loadouts else baseline_exams(a.seeds)
+    by_key = {}
+    for group, key, seed, loadout in exams:
+        if key in by_key:
+            raise ValueError(f"duplicate input exam key {key!r}")
+        by_key[key] = (group, key, seed, loadout, _loadout_sha256(loadout))
+    rows, done = [], set()
+    needs_newline = False
+    if a.out and os.path.exists(a.out):
+        with open(a.out, encoding="utf-8") as f:
+            for line in f:
+                needs_newline = not line.endswith("\n")
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                key = row["key"]
+                if key in done:
+                    raise ValueError(f"{a.out}: duplicate exam key {key!r}")
+                if key not in by_key:
+                    raise ValueError(f"{a.out}: exam {key!r} is absent from the current inputs")
+                group, _, seed, _, digest = by_key[key]
+                expected = {"group": group, "seed": seed, "loadout_sha256": digest, "arms": arms, "budget": budget}
+                for field, value in expected.items():
+                    if field not in row:
+                        raise ValueError(f"{a.out}: cannot resume exam {key!r} without recorded {field}")
+                    if row[field] != value:
+                        raise ValueError(f"{a.out}: cannot resume exam {key!r} with different {field}")
+                outcomes = (row.get("scores") or {}).keys() | (row.get("failed") or {}).keys()
+                if outcomes != arms.keys() or _result_arms(row) != outcomes:
+                    raise ValueError(f"{a.out}: exam {key!r} has incompatible arm results")
+                done.add(key)
+                rows.append(row)
+    jobs = [(*exam, arms, budget) for key, exam in by_key.items() if key not in done]
+    print(f"{len(jobs)} exams to play ({len(done)} done), arms {list(arms)}, budget {budget}", flush=True)
+    if not jobs:
+        summarize(rows, a.ref)
+        return 0
     from GakumasCLI import paths
     lib = a.lib or os.environ.get("GKMS_NATIVE_LIB") or str(paths.NATIVE_LIB)
-    rows, done = [], set()
-    if a.out and os.path.exists(a.out):
-        rows = [json.loads(x) for x in open(a.out, encoding="utf-8") if x.strip()]
-        done = {r["key"] for r in rows}
-    jobs = [(gr, k, s, lo, arms, budget) for gr, k, s, lo in exams if k not in done]
-    print(f"{len(jobs)} exams to play ({len(done)} done), arms {[n for n, _ in arms]}, budget {budget}", flush=True)
     sink = open(a.out, "a", encoding="utf-8") if a.out else None
     try:
         with Pool(a.workers, initializer=_init, initargs=(lib,)) as pool:
             for k, r in enumerate(pool.imap_unordered(_play, jobs), 1):
                 rows.append(r)
                 if sink:
-                    sink.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    sink.write(("\n" if needs_newline else "") + json.dumps(r, ensure_ascii=False) + "\n")
+                    needs_newline = False
                     sink.flush()
                 if k % 50 == 0:
                     print(f"  {k}/{len(jobs)}", flush=True)

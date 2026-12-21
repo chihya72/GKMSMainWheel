@@ -61,9 +61,9 @@ GK_FN void queue_move_effects(Core *c, int slot) {
     if (!row || row->move_trigger != 5 || row->n_mv <= 0) return;
     GkmsState *g = &c->g;
     uint64_t bit = (uint64_t)1 << (slot & 63);
-    if (g->d_move_fired & bit) return;
+    if (g->d_move_fired[slot >> 6] & bit) return;
     if (g->d_n_pending_move >= GKMS_MAX_PENDING_MOVE || row->n_mv > 4) { UNSUP(c, slot); return; }
-    g->d_move_fired |= bit;
+    g->d_move_fired[slot >> 6] |= bit;
     int i = g->d_n_pending_move++;
     g->d_pending_move_slot[i] = (int16_t)slot;
     g->d_pending_move_n[i] = row->n_mv;
@@ -175,13 +175,13 @@ GK_FN void finish_play(Core *c, int s) {
     if (mp == 1) { int16_t one = (int16_t)s; add_hand_difference(c, &one, 1); }
     else if (mp == 2) zinsert(c, Z_DECK, 0, s);
     else if (mp == 3) zappend(c, Z_DECK, s);
-    else if (mp == 4) zinsert(c, Z_DECK, (int)rng_range(c, 0, zlen(c, Z_DECK)), s);
+    else if (mp == 4) zinsert(c, Z_DECK, (int)rng_range(c, 0, zlen(c, Z_DECK) + c->M->es_fix_deck_random), s);
     else if (mp == 6) zappend(c, Z_LOST, s);
     else if (mp == 7) {
         if (zlen(c, Z_HOLD) >= c->g.d_hold_limit && zlen(c, Z_HOLD) > 0) zappend(c, Z_GRAVE, zpop(c, Z_HOLD, 0));
         zappend(c, Z_HOLD, s);
-    } else if (mp == 8 && c->R->synchro) {
-        zappend(c, Z_REMOVE, s); c->sy_removed |= uint64_t(1) << (s & 63);
+    } else if (mp == 8) {
+        zappend(c, Z_REMOVE, s); mark_slot(c->sy_removed, s);
     } else { cd->grave_source = c->M->sid_post_play; zappend(c, Z_GRAVE, s); }
 }
 
@@ -210,27 +210,35 @@ GK_FN void create_card_deck_random(Core *c, int32_t pid, int64_t upg) {
     int s = new_card(c, pid, upg);
     if (s < 0) return;
     int64_t before = zlen(c, Z_DECK);
-    int64_t idx = rng_range(c, 0, before);
+    int64_t idx = rng_range(c, 0, before + c->M->es_fix_deck_random);
     zinsert(c, Z_DECK, (int)idx, s);
 }
 
-// deck.py:create_cards_deck_random: sample every insertion against the pre-batch deck length, then apply placements
-// in ascending index order.
-GK_HEAVY void create_cards_deck_random_batch(Core *c, const int32_t *pid, const int64_t *upg, int n) {
-    if (n < 0 || n > GKMS_MAX_CARDS) { UNSUP(c, n); return; }
-    int slots[GKMS_MAX_CARDS], pos[GKMS_MAX_CARDS], order[GKMS_MAX_CARDS];
-    int before = zlen(c, Z_DECK);
-    for (int i = 0; i < n; i++) {
-        slots[i] = new_card(c, pid[i], upg[i]);
-        if (slots[i] < 0 || c->unsup) return;
-        pos[i] = (int)rng_range(c, 0, before); order[i] = i;
+// InsertCard at DeckRandom, several cards at once (created cards, a batch move).
+GK_HEAVY void insert_batch_deck_random(Core *c, const int *slots, int n) {
+    if (c->M->es_fix_deck_random) {
+        for (int i = 0; i < n; i++) zinsert(c, Z_DECK, (int)rng_range(c, 0, zlen(c, Z_DECK) + 1), slots[i]);
+        return;
     }
+    int pos[GKMS_MAX_CARDS], order[GKMS_MAX_CARDS];
+    int before = zlen(c, Z_DECK);
+    for (int i = 0; i < n; i++) { pos[i] = (int)rng_range(c, 0, before); order[i] = i; }
     for (int i = 1; i < n; i++) {
         int x = order[i], j = i - 1;
         while (j >= 0 && pos[order[j]] > pos[x]) { order[j + 1] = order[j]; j--; }
         order[j + 1] = x;
     }
     for (int i = 0; i < n; i++) zinsert(c, Z_DECK, pos[order[i]], slots[order[i]]);
+}
+
+GK_HEAVY void create_cards_deck_random_batch(Core *c, const int32_t *pid, const int64_t *upg, int n) {
+    if (n < 0 || n > GKMS_MAX_CARDS) { UNSUP(c, n); return; }
+    int slots[GKMS_MAX_CARDS];
+    for (int i = 0; i < n; i++) {
+        slots[i] = new_card(c, pid[i], upg[i]);
+        if (slots[i] < 0 || c->unsup) return;
+    }
+    insert_batch_deck_random(c, slots, n);
 }
 
 // deck.py create_card_hand

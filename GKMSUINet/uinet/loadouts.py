@@ -24,6 +24,10 @@ STATION_TZ = timezone(timedelta(hours=8))
 POOL = engine.TREE / "data" / "loadouts" / "pool.v1.jsonl"
 POOL_V2 = engine.TREE / "data" / "loadouts" / "pool.v2.jsonl"
 POOL_V3 = engine.TREE / "data" / "loadouts" / "pool.v3.jsonl"
+POOL_HN = engine.TREE / "data" / "loadouts" / "pool.hn.jsonl"
+HN_FILE = re.compile(r"^hif/loadout_(.+)_(\d+)\.json$")
+HN_KINDS = ("nia", "hajime", "lesson")
+HN_HELD_FRACTION = 0.2
 
 
 def _tools():
@@ -227,6 +231,99 @@ def collect(root, out_path, log=print):
     by = Counter((it["source"], it["held_out"]) for it in kept)
     log(f"pool: {len(kept)} rounds {dict(by)}; not buildable {dict(bad)}")
     return kept
+
+
+def hn_group(run_id, loadout):
+    """The split unit of pool.hn: the station's day, the produce and the idol card."""
+    m = re.match(r"^tl\d+-(\d{8})-", run_id)
+    return f"{m.group(1) if m else run_id}/{loadout.get('produce_id')}/{loadout.get('idol_card_id')}"
+
+
+def hn_held_groups(items):
+    """The held-out groups of pool.hn: per scenario (N.I.A; 初, its auditions and lessons together) and plan type,
+    the groups sorted by sha1(group), the first ceil(HN_HELD_FRACTION x groups)."""
+    import math
+    by = defaultdict(set)
+    for it in items:
+        by[("nia" if it["kind"] == "nia" else "hajime", it["plan"])].add(it["group"])
+    held = set()
+    for _k, groups in sorted(by.items()):
+        order = sorted(groups, key=lambda g: hashlib.sha1(f"hn/{g}".encode()).hexdigest())
+        held.update(order[:math.ceil(HN_HELD_FRACTION * len(order))])
+    return held
+
+
+def collect_hn(root, out_path, log=print):
+    """pool.hn: every N.I.A audition, 初 audition and 初 lesson the stations recorded, from an archive root (the run
+    archive, or an older layout through ``archive.open_archive``): the ``hif/loadout_<step>_<seed>.json`` files the
+    panel wrote when it followed the round, of every ``live-runs`` entry.
+    """
+    engine.setup()
+    from GakumasCLI.corpus import archive
+    a = archive.open_archive(root)
+    best, skipped, bad = {}, Counter(), Counter()
+    for e in sorted(a.entries("live-runs"), key=lambda x: x["id"]):
+        entry = a.entry(e["id"])
+        run = entry["id"].split(".a")[0]
+        mode = entry.get("event_mode")
+        files = [p for p in a.files(entry) if HN_FILE.match(p)]
+        if not files:
+            continue
+        ms = run_time_ms(run)
+        window = event_of_ms(ms) if ms else None
+        for path in sorted(files):
+            try:
+                lo = json.loads(a.read(entry, path))
+            except (OSError, ValueError, KeyError) as exc:
+                skipped[f"unreadable:{type(exc).__name__}"] += 1
+                continue
+            if lo.get("schema") != "gkms.hif_loadout.v1" or str(lo.get("produce_id") or "") == "tower":
+                skipped["not a produce round"] += 1
+                continue
+            kind = engine.kind_of(lo)
+            if kind not in HN_KINDS:
+                skipped[kind] += 1
+                continue
+            if mode not in (None, "none"):
+                skipped[f"event mode {mode}"] += 1
+                continue
+            if mode is None and window:
+                skipped[f"mode not recorded, {window}"] += 1
+                continue
+            seed = int(HN_FILE.match(path).group(2))
+            step = str(lo.get("step_id")) if kind == "lesson" else \
+                STEP_OF_ROUND.get(str(lo.get("round") or "").lower(), str(lo.get("round")))
+            key = (seed, step)
+            if key in best:
+                continue
+            try:
+                s, meta = engine.build(dict(lo, seed=lo.get("seed") or seed))
+            except Exception as exc:                                      # noqa: BLE001
+                bad[f"{kind}: {type(exc).__name__}: {str(exc)[:70]}"] += 1
+                continue
+            if kind != "lesson" and not any((s.config.audition_permils or {}).values()):
+                bad[f"{kind}: score multipliers all 0 (capture)"] += 1
+                continue
+            lo = dict(lo, seed=lo.get("seed") or seed)
+            group = hn_group(run, lo)
+            best[key] = {"key": f"live:{seed}_{step}", "source": "live", "kind": kind, "group": group, "run": entry["id"],
+                         "time_ms": ms, "step": step, "produce": lo["produce_id"], "idol": lo["idol_card_id"],
+                         "loadout": lo, "recorded_score": None, "actions": None, "plan": int(meta["plan_type"]),
+                         "limit_turn": int(meta["limit_turn"]), "score_cap": meta.get("score_cap")}
+    items = sorted(best.values(), key=lambda it: (it["kind"], it["key"]))
+    held = hn_held_groups(items)
+    for it in items:
+        it["held_out"] = it["group"] in held
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        for it in items:
+            fh.write(json.dumps(it, ensure_ascii=False, separators=(",", ":")) + "\n")
+    by = Counter((it["kind"], "held" if it["held_out"] else "train") for it in items)
+    groups = Counter(("nia" if it["kind"] == "nia" else "hajime", it["group"] in held)
+                     for it in {it["group"]: it for it in items}.values())
+    log(f"pool.hn: {len(items)} rounds {dict(sorted(by.items()))}; groups (scenario, held) {dict(sorted(groups.items()))}; "
+        f"left out {dict(skipped)}; not buildable {dict(bad)}")
+    return items
 
 
 def load(path=POOL):
@@ -477,9 +574,14 @@ if __name__ == "__main__":
     e.add_argument("--corpus", required=True)
     e.add_argument("--hold-new", action="store_true",
                    help="hold out 20%% of every round added after pool.v1, per archetype (hold_new)")
+    h = sub.add_parser("collect-hn", help="pool.hn (N.I.A auditions, 初 auditions and lessons) from an archive")
+    h.add_argument("out")
+    h.add_argument("--corpus", required=True)
     a = ap.parse_args()
     if a.cmd == "collect":
         collect(a.corpus, a.out)
+    elif a.cmd == "collect-hn":
+        collect_hn(a.corpus, str(Path(a.out).resolve()))
     else:
         a.out = str(Path(a.out).resolve())
         items = extend(a.base, a.corpus, a.out, drop_gone=a.hold_new)

@@ -178,12 +178,12 @@ def _valid_score(session, path):
 
 
 def lesson_rank(session, path, score):
-    """(score, stamina at the end) of a line of a 初 lesson -- lines of one score keep the one with more 体力
-    (scenario.policy_search._better ranks them so); (score) for any other round."""
+    """(score) for any other round."""
     if not str(session.config.segment_type).startswith("Lesson"):
         return (score,)
-    return (score, int(SV.replay_session(session, [tuple(a) if a[0] != "select" else ("select", a[1])
-                                                     for a in path]).state.stamina))
+    from GakumasCLI.scenario.policy_search import lesson_key
+    return (score, *lesson_key(SV.replay_session(session, [tuple(a) if a[0] != "select" else ("select", a[1])
+                                                           for a in path])))
 
 
 def _beats(session, path, score, best_path, best):
@@ -339,8 +339,13 @@ def _search_paths(session, start_path, *, nrpa_seconds, tail_seconds, seed, prio
                   from_scratch, polish_start=True, restarts=DEFAULT_RESTARTS,
                   stabilization=DEFAULT_STABILIZATION, rules=None, tail_turns=None, objective_out=None,
                   repetition_limit=0, run_transitions=None, nrpa_transitions=None, timing=None,
-                  chunk_observer=None):
+                  chunk_observer=None, run_levels=None, run_policy=None, run_tail_seconds=None):
     """One search on one session with one search seed."""
+    variant = "gnrpa"
+    if run_policy:
+        variant, prior = run_policy["variant"], run_policy["prior"]
+        if run_tail_seconds is not None and nrpa_transitions is None:
+            tail_seconds = min(tail_seconds, run_tail_seconds)
     lr = {"repetition_limit": int(repetition_limit)} if repetition_limit else {}
     if rules is not None or tail_turns is not None:
         return _search_paths_rules(session, start_path, nrpa_seconds=nrpa_seconds, tail_seconds=tail_seconds,
@@ -348,7 +353,7 @@ def _search_paths(session, start_path, *, nrpa_seconds, tail_seconds, seed, prio
                                    restarts=restarts, stabilization=stabilization, rules=rules,
                                    tail_turns=tail_turns, objective_out=objective_out,
                                    run_transitions=run_transitions, nrpa_transitions=nrpa_transitions,
-                                   timing=timing, **lr)
+                                   timing=timing, run_levels=run_levels, variant=variant, **lr)
     steps = []
     if from_scratch:
         best_path, best = None, None
@@ -386,7 +391,7 @@ def _search_paths(session, start_path, *, nrpa_seconds, tail_seconds, seed, prio
             run_seed = _run_seed(seed, k, chunked)
             t0 = time.perf_counter()
             root, prefix, local_prior, local_stabilization, details = session, (), prior, None, {}
-            shape_args = dict(lr, levels=auto_levels(transitions=transitions)) if chunked else lr
+            shape_args = dict(lr, levels=run_levels or auto_levels(transitions=transitions)) if chunked else lr
             if shapes is not None:
                 root, prefix, local_prior, local_stabilization, details = shapes.prepare(k, transitions, raw_path)
                 if switches.deep_nesting:
@@ -394,7 +399,7 @@ def _search_paths(session, start_path, *, nrpa_seconds, tail_seconds, seed, prio
             charged = details.get("charged", 0)
             if charged and not 0 < charged < transitions:
                 raise ValueError("experimental traversal exceeds this chunk's budget")
-            _b, path, stats = policy_search(root, deadline=deadline, seed=run_seed, variant="gnrpa",
+            _b, path, stats = policy_search(root, deadline=deadline, seed=run_seed, variant=variant,
                                             prior=local_prior, initial_route=hint if k == 0 and not chunked else None,
                                             transitions=transitions - charged if charged else transitions,
                                             stabilization=int(local_stabilization or stabilization or 1), **shape_args)
@@ -443,7 +448,7 @@ def _search_paths(session, start_path, *, nrpa_seconds, tail_seconds, seed, prio
 
 def _search_paths_rules(session, start_path, *, nrpa_seconds, tail_seconds, seed, prior, from_scratch,
                         polish_start, restarts, stabilization, rules, tail_turns, objective_out, repetition_limit=0,
-                        run_transitions=None, nrpa_transitions=None, timing=None):
+                        run_transitions=None, nrpa_transitions=None, timing=None, run_levels=None, variant="gnrpa"):
     """_search_paths with a timeline: the same steps, ranked by ``rules.evaluate``'s objective."""
     steps = []
 
@@ -484,9 +489,10 @@ def _search_paths_rules(session, start_path, *, nrpa_seconds, tail_seconds, seed
                                                             nrpa_transitions):
             run_seed = _run_seed(seed, k, chunked)
             t0 = time.perf_counter()
-            _b, path, stats = policy_search(session, deadline=deadline, seed=run_seed, variant="gnrpa",
+            shape = dict(kw, levels=int(run_levels)) if (chunked and run_levels) else kw
+            _b, path, stats = policy_search(session, deadline=deadline, seed=run_seed, variant=variant,
                                             prior=prior, initial_route=hint if k == 0 and not chunked else None,
-                                            transitions=transitions, stabilization=int(stabilization or 1), **kw,
+                                            transitions=transitions, stabilization=int(stabilization or 1), **shape,
                                             **({"repetition_limit": int(repetition_limit)} if repetition_limit else {}))
             score, ok, v, unmet = value(path)
             _time_run(timing, time.perf_counter() - t0, stats)
@@ -528,6 +534,44 @@ def _search_paths_rules(session, start_path, *, nrpa_seconds, tail_seconds, seed
 
 # --- process pool: one process per search seed, full budget each ------------
 
+def job_run_transitions(job):
+    """a scenario's own GNRPA run length for a job -- the job's ``run_transitions``, else its loadout's
+    (scenario/tops.py); None: RUN_TRANSITIONS."""
+    value = job.get("run_transitions") or (job.get("loadout") or {}).get("run_transitions")
+    return int(value) if value else None
+
+
+def job_run_levels(job):
+    """the nesting depth of a job's runs -- the job's ``run_levels``, else its loadout's; None: as before."""
+    value = job.get("run_levels") or (job.get("loadout") or {}).get("run_levels")
+    return int(value) if value else None
+
+
+def loadout_policy(doc, prior):
+    """The search variant and prior a loadout asks for ({"variant", "prior"}); {} for every loadout but a TOPS
+    audition's that names one.
+    """
+    if (doc or {}).get("scenario") == "tops":
+        from GakumasCLI.scenario.tops import audition_policy
+        return audition_policy(doc, prior)
+    return {}
+
+
+def job_run_shape(job, prior=None):
+    """_search_paths keywords for a job's own GNRPA runs ({} when it has none)."""
+    out = {}
+    if job_run_transitions(job):
+        out["run_transitions"] = job_run_transitions(job)
+    if job_run_levels(job):
+        out["run_levels"] = job_run_levels(job)
+    policy = loadout_policy(job.get("loadout"), prior)
+    if policy:
+        out["run_policy"] = policy
+        if job["loadout"].get("run_tail_seconds") is not None:
+            out["run_tail_seconds"] = float(job["loadout"]["run_tail_seconds"])
+    return out
+
+
 def _pool_worker(connection, prior_path, master_dir=None, cancel=None):
     """Long-lived worker: loads the master (and the prior) once, then runs one
     search per job.
@@ -565,6 +609,7 @@ def _pool_worker(connection, prior_path, master_dir=None, cancel=None):
                 from GakumasCLI.native.native_session import make_session
                 session, _ = make_session(master, job["loadout"], seed=int(job["exam_seed"]))
                 shape = {k: int(job[k]) for k in ("levels", "iterations", "stabilization") if job.get(k)}
+                shape.update(loadout_policy(job["loadout"], prior))
                 best, _path, stats = policy_search(session, deadline=float(job["budget"]),
                                                    seed=int(job.get("search_seed") or DEFAULT_SEARCH_SEED), **shape)
                 out = {"status": "ok", "seed": job.get("exam_seed"), "score": int(best.state.score),
@@ -573,6 +618,9 @@ def _pool_worker(connection, prior_path, master_dir=None, cancel=None):
                 if job.get("split"):
                     st = best.state
                     out["split"] = [int(st.score_vocal), int(st.score_dance), int(st.score_visual)]
+                if job.get("lesson_key"):
+                    from GakumasCLI.scenario.policy_search import lesson_key
+                    out["lesson_key"] = [int(x) for x in lesson_key(best)]
                 connection.send(out)
             except Exception:
                 connection.send({"status": "failed", "seed": job.get("exam_seed"),
@@ -621,6 +669,7 @@ def _pool_worker(connection, prior_path, master_dir=None, cancel=None):
                 extra["tail_turns"] = int(job["tail_turns"])
             if job.get("nrpa_transitions"):
                 extra["nrpa_transitions"] = int(job["nrpa_transitions"])
+            extra.update(job_run_shape(job, prior))
             timing = {"build": t_prefix - t_build}
             t_search = time.perf_counter()
             timing["prefix"] = t_search - t_prefix

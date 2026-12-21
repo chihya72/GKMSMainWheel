@@ -17,7 +17,8 @@ enum { RT_T_DRINK = 0, RT_T_END = 1, RT_T_PLAY = 2, RT_T_NONE = 3 };
 enum { RT_F_SCORE = 0, RT_F_STAMINA = 1, RT_F_BLOCK = 2, RT_F_LESSON_BUFF = 3, RT_F_REVIEW = 4,
        RT_F_AGGRESSIVE = 5, RT_F_FULL_POWER = 6,
        RT_F_LOST_SSR = 7, RT_F_DEBUFFS = 8,
-       RT_F_SHARE_VO = 9, RT_F_SHARE_DA = 10, RT_F_SHARE_VI = 11 };
+       RT_F_SHARE_VO = 9, RT_F_SHARE_DA = 10, RT_F_SHARE_VI = 11,
+       RT_F_MISSION_1 = 12, RT_F_MISSION_2 = 13, RT_F_MISSION_3 = 14 };
 
 struct RuleOne {
     uint64_t abs_mask;
@@ -195,6 +196,10 @@ GK_FN int64_t rt_field(const Core *c, int f) {
         if (total <= 0) return 0;
         int64_t x = f == RT_F_SHARE_VO ? vo : f == RT_F_SHARE_DA ? da : vi;
         return x * 1000 / total;
+    }
+    case RT_F_MISSION_1: case RT_F_MISSION_2: case RT_F_MISSION_3: {
+        int i = f - RT_F_MISSION_1;
+        return i < ST(c)->n_missions ? ST(c)->mission_hits[i] : 0;
     }
     }
     return 0;

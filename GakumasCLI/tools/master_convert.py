@@ -157,7 +157,9 @@ def append_strings(path):
     supports = [json.loads(line)["decoded"]["id"] for line in
                 (ENGINE / "ro" / "master" / "tables" / "SupportCard.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()]
-    missing = sorted({s for s in list(master_strings(master)) + supports if s not in have})
+    from GakumasCLI.native.mcompile import strings_needed
+    missing = sorted({s for s in list(master_strings(master)) + supports + sorted(strings_needed(master))
+                      if s not in have})
     if missing:
         Path(path).write_text(json.dumps(strings + missing, ensure_ascii=False, indent=1) + "\n",
                               encoding="utf-8", newline="\n")

@@ -8,7 +8,7 @@ import hashlib
 import json
 
 DOMAIN = b"GKMS-PS/1\x00"
-PS_RULES = 1
+PS_RULES = 2
 
 
 def canonical(obj) -> bytes:

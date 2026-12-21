@@ -94,9 +94,11 @@ GK_FN void card_enchant_on_status_change(Core *c, int effect_type);
 #define count_up_interval(c, effect_type, permil) do { Core *c_u_ = (c); \
     if (c_u_->phase_candidates[52] | c_u_->phase_candidates[53]) count_up_interval_body(c_u_, (effect_type), (permil)); } while (0)
 
-// ---------------------------------------------------------------------------
-// snapshots (exam.py ExamState._play_snapshot, exam_session.py ExamSession.play)
-// ---------------------------------------------------------------------------
+GK_FN int64_t pbm_left(const ExamStateP *S) {
+    if (S->parameter_buff_multiple_until_turn == NONE) return 0;
+    const int fresh = S->parameter_buff_multiple_fresh_turn == S->turn;
+    return imax(0, S->parameter_buff_multiple_until_turn - S->turn + (fresh ? 0 : 1));
+}
 GK_FN void snap_take(Core *c, Snap *s) {
     ExamStateP *S = ST(c);
     s->valid = 1;
@@ -107,16 +109,15 @@ GK_FN void snap_take(Core *c, Snap *s) {
     s->review = S->review; s->aggressive = S->aggressive; s->block = S->block; s->stamina = S->stamina;
     s->stance = S->idol_status_type;
     s->stance_step = S->idol_status_step_count;
-    s->pbm_turns = S->parameter_buff_multiple_until_turn == NONE ? 0
-                 : imax(0, S->parameter_buff_multiple_until_turn - S->turn + 1);
+    s->pbm_turns = pbm_left(S);
+    s->tcs = S->turn_consumed_stamina;
     s->n_sc = 0;
 }
 
 // exam.py _parameter_buff_multiple_turns: zekkouchou turns left
 GK_FN int64_t pbm_turns(Core *c) {
     ExamStateP *S = ST(c);
-    if (S->parameter_buff_multiple_until_turn == NONE) return 0;
-    return imax(0, S->parameter_buff_multiple_until_turn - S->turn + 1);
+    return pbm_left(S);
 }
 
 // exam.py _card_search_count; defined in core_effects.h
@@ -180,12 +181,31 @@ GK_OUTLINE int field_status_one(Core *c, int64_t st, int64_t v, int neg, int32_t
         break;
     }
     case 53: ok = (s ? s->pbm_turns : pbm_turns(c)) >= v; break;
+    case 55: {
+        int live = 0;
+        for (int i = 0; i < S->n_tes; ++i) {
+            const TES *te = &S->tes[i];
+            if (!te->remaining_turns || (te->limit_count >= 0 && te->spent_total >= te->limit_count)) continue;
+            bool equipment = false;
+            for (int j = 0; j < S->trigger_effect_limits.n; ++j)
+                if (S->trigger_effect_limits.key[j] == te->enchant_id) { equipment = true; break; }
+            if (!equipment) ++live;
+        }
+        ok = live >= v;
+        break;
+    }
+    case 56: ok = S->turn_play_count >= v; break;
     case 58: {
         int n = active_debuff_count(c);
         if (n < 0) return 0;
         ok = n >= v;
         break;
     }
+    case 60: ok = (s ? s->tcs : S->turn_consumed_stamina) >= v; break;
+    case 61: case 62: case 63:
+        if (!(c->R->has_permil[1] | c->R->has_permil[2] | c->R->has_permil[3])) return FS_UNKNOWN;
+        ok = (st == 61 ? S->score_vocal : st == 62 ? S->score_dance : S->score_visual) >= v;
+        break;
     default: return FS_UNKNOWN;
     }
     return neg ? !ok : ok;
@@ -266,6 +286,7 @@ GK_FN int trigger_condition_matches(Core *c, const TriggerRow *t, const CardView
         if (!(S->has_oikomi_threshold && S->score >= S->oikomi_threshold) && (!wanted || S->current_parameter_type != wanted)) return 0;
     }
     if (!card_matches_trigger_search(c, t, pc)) return 0;
+    if (phase == 59 && (!t->n_pval || P64(c, t->pval_off)[0] <= 0)) return 0;
     if (phase == 13 || phase == 34) {
         if (phase == 34) {
             int at = field_status_ok(c, t, c->consume_valid ? &c->consume : 0);
@@ -302,6 +323,18 @@ GK_FN int card_matches_trigger_search(Core *c, const TriggerRow *t, const CardVi
     const SearchRow *sr = search_row(c, t->search);
     if (!sr) UNSUP_RET(c, t->search, 0);
     return search_match(c, sr, &pc->r, rrow(c, &pc->r)->id, -1, 1, pc->slot);
+}
+
+// Refine missions use the same master predicates but never install an enchant, fire an effect, consume RNG, or change
+// the hand.
+GK_FN void count_missions(Core *c, int phase, const CardView *pc, int64_t value) {
+    ExamStateP *s = ST(c);
+    for (int i = 0; i < s->n_missions; ++i) {
+        const TriggerRow *t = trig_row(c, s->mission_trigger[i]);
+        if (!t) UNSUP_RET(c, s->mission_trigger[i], );
+        if (trig_has_phase(c, t, phase) && trigger_condition_matches(c, t, pc, value, phase, 0))
+            ++s->mission_hits[i];
+    }
 }
 
 // Nonportable acceleration sidecar: phase_candidates[p] = the slots whose trigger lists phase p (p < 64), tes_row[i]
@@ -348,7 +381,11 @@ GK_GUARD int select_triggers_body(Core *c, int phase, const CardView *pc, int64_
         if ((unsigned)phase >= 64 && !trig_has_phase(c, t, phase)) continue;
         if (ts->limit_count >= 0 && ts->spent_total >= ts->limit_count) continue;
         if (ts->limit_count_in_turn >= 0 && ts->spent_in_turn >= ts->limit_count_in_turn) continue;
-        int64_t tpv = (phase == 23 || phase == 25) ? ts->phase_count : phase_value;
+        if (phase == 59) {
+            if (!card_matches_trigger_search(c, t, pc)) continue;
+            ++ts->phase_count;
+        }
+        int64_t tpv = (phase == 23 || phase == 25 || phase == 59) ? ts->phase_count : phase_value;
         if (phase == 22) tpv -= ts->interval22_origin;
         int64_t inst = ts->installed_play_count;
         if (phase == 44) { tpv = ts->has_interval44 ? ts->interval44_count : 0; inst = 0; }
@@ -537,6 +574,11 @@ GK_FN void raise_stamina_reduced(Core *c, int phase, int64_t lost, const CardVie
     dispatch(c, phase, pc, 0, ambient_permil(c));
 }
 
+GK_FN void note_consumed_stamina(ExamStateP *S, int64_t d) {
+    S->consumed_stamina += d;
+    S->turn_consumed_stamina += d;
+}
+
 // exam.py damage_stamina
 GK_FN int64_t damage_stamina(Core *c, int64_t cost, int ignore_block) {
     ExamStateP *S = ST(c);
@@ -546,7 +588,7 @@ GK_FN int64_t damage_stamina(Core *c, int64_t cost, int ignore_block) {
     S->block = imax(0, S->block - bd);
     int64_t before = S->stamina;
     S->stamina = imin(S->max_stamina, imax(0, S->stamina - sd));
-    S->consumed_stamina += before - S->stamina;
+    note_consumed_stamina(S, before - S->stamina);
     return before - S->stamina;
 }
 
@@ -602,7 +644,7 @@ GK_FN void consume_pbm_turns(Core *c, int64_t n) {
     int64_t until = S->parameter_buff_multiple_until_turn;
     if (until != NONE) {
         int fresh = S->parameter_buff_multiple_fresh_turn == S->turn;
-        int64_t rem = imax(0, until - S->turn + (fresh ? 0 : 1) - n);
+        int64_t rem = imax(0, pbm_left(S) - n);
         if (rem > 0) S->parameter_buff_multiple_until_turn = S->turn + rem - (fresh ? 0 : 1);
         else {
             S->parameter_buff_multiple_until_turn = NONE; S->parameter_buff_multiple_per_turn = 0;
@@ -851,7 +893,7 @@ GK_FN int64_t calculate_adding_parameter(Core *c, int64_t value, int has_scale, 
     v = f32_mul(lesson_multiple, v);
     v = f32_mul(lesson_status, v);
     v = f32_mul(stance, v);
-    if (S->meta_stage == 1) v = f32_mul(f32_div((double)imax(0, c->M->es_meta[2]), 1000.0), v);
+    if (S->meta_stage == 1) v = f32_mul(f32_div((double)imax(0, 1000 - c->M->es_meta[2]), 1000.0), v);
     else if (S->meta_stage == 2) v = f32_mul(f32_div((double)(1000 + c->M->es_meta[4]), 1000.0), v);
     v = f32(v + f32(-0.0001));
     return imin(ceil_f32(v), INT_MAX32);

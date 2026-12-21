@@ -94,11 +94,14 @@ def normalize_loadout(document):
 def build_produce_exam_session(master, document, seed=None):
     from GakumasCLI.scenario.hif import _build_audition_loadout_session, HifDifficultyMissing
     from GakumasCLI.scenario.plan_support import check_loadout
-    doc = normalize_loadout(document)
+    from GakumasCLI.scenario import tops
+    doc = document if isinstance(document, dict) and document.get("schema") == tops.SCHEMA else normalize_loadout(document)
     refused = check_loadout(master, doc)
     if refused:
         raise ExamInputError(refused)
     try:
+        if doc.get("schema") == tops.SCHEMA:
+            return tops.build_session(master, doc, seed)
         if tower.is_tower(doc["produce_id"]):
             return tower.build_session(master, doc, seed)
         if hajime.is_lesson_document(doc):

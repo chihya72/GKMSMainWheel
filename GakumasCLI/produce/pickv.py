@@ -356,7 +356,29 @@ def write_packs(packs, out_dir):
     return meta
 
 
-def restamp(out_dir, old_cards, master_dir=None):
+def _ruled_rows(old, new, effective):
+    """OLD's rows all in NEW, and every row of OLD that NEW changed is one recorded_before.json lists under EFFECTIVE;
+    returns the changed keys."""
+    from GakumasCLI.corpus.recorded_master import RECORDED
+    ruled = {(o["key"]["id"], int(o["key"].get("upgradeCount") or 0))
+             for o in (json.loads(RECORDED.read_text("utf-8")).get(effective) or {}).get("ProduceCard", ())}
+
+    def rows(data):
+        out = {}
+        for line in data.decode("utf-8").splitlines():
+            if line.strip():
+                r = json.loads(line)
+                out[(r["decoded"]["id"], int(r["outer"]["UpgradeCount"]))] = line
+        return out
+    was, now = rows(old), rows(new)
+    changed = sorted(k for k in was if now.get(k) != was[k])
+    stray = [k for k in changed if k not in ruled]
+    if stray:
+        raise SystemExit(f"ProduceCard.jsonl rows changed outside the ruled set {effective}: {stray[:5]}: rebuild")
+    return changed
+
+
+def restamp(out_dir, old_cards, master_dir=None, ruled=None):
     """a master update that only appends ProduceCard rows (tools/master_mirror ``apply``) leaves every built pack's V,
     route_ref, st and swap as they were -- the cards a pack names keep their rows, the new cards are in no record of
     its snapshot -- but moves the digest, so every device would call the packs stale (「选卡包已过期」) until a rebuild.
@@ -368,7 +390,9 @@ def restamp(out_dir, old_cards, master_dir=None):
     index = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
     if index.get("master") != was:
         raise SystemExit(f"the packs are on master {index.get('master')}, not {was} (OLD_CARDS)")
-    if not new.startswith(old):
+    if ruled:
+        _ruled_rows(old, new, ruled)
+    elif not new.startswith(old):
         raise SystemExit("ProduceCard.jsonl changed beyond appended rows: rebuild the packs (build)")
     n = 0
     for path in sorted(out_dir.glob("i_card-*.json")):
@@ -1209,13 +1233,14 @@ def main(argv=None):
     r.add_argument("out")
     r.add_argument("--old-cards", required=True, help="the ProduceCard.jsonl the packs were built on")
     r.add_argument("--tables")
+    r.add_argument("--ruled", help="an instant of ro/master/recorded_before.json; rows it lists may differ")
     s = sub.add_parser("show")
     s.add_argument("idol")
     s.add_argument("--dir")
     s.add_argument("--top", type=int, default=25)
     args = ap.parse_args(argv)
     if args.cmd == "restamp":
-        was, now, n = restamp(args.out, args.old_cards, args.tables)
+        was, now, n = restamp(args.out, args.old_cards, args.tables, ruled=args.ruled)
         print(f"RESTAMPED {n} packs master {was} -> {now}")
         return
     {"build": _cmd_build, "swap": _cmd_swap, "validate": _cmd_validate, "show": _cmd_show}[args.cmd](args)

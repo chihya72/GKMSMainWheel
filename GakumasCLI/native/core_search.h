@@ -87,7 +87,7 @@ struct SearchParams {
 };
 
 #define S_MAXA 16
-#define S_MAXPATH 160
+#define S_MAXPATH 480
 #define S_MAXK 2048
 #define S_MAXCURVE 512
 
@@ -373,7 +373,7 @@ GK_FN int choices(Search *s, Core *c, int biased, uint16_t *acts, TraceStep *ts)
             b = (biased && idx == preferred) ? 2.0 : 0.0;
             if (pr && pr->has_prior) {
                 const int slot = zget(c, Z_HAND, idx);
-                const CardRow *row = ((c->resolved_valid >> slot) & 1) ? &c->M->cards[c->res[slot].row] : 0;
+                const CardRow *row = (has_slot(c->resolved_valid, slot)) ? &c->M->cards[c->res[slot].row] : 0;
                 if (!row || row->id != cd->produce_card_id || row->upg != cd->current_upgrade_count)
                     row = card_row(c, cd->produce_card_id, cd->current_upgrade_count);
                 if (!row) { s->failed = 3; return 0; }
@@ -515,6 +515,10 @@ GK_FN int playout(Search *s, const double *pol, int greedy) {
     r->score = c->g.st.score;
     r->major = 0;
     r->minor = s->P->lesson_stamina ? c->g.st.stamina : 0;
+    if (s->P->lesson_stamina == 2) {
+        int64_t left = c->R->limit_turn + c->g.st.extra_turns - c->g.s_turn;
+        r->minor = r->minor * 64 + (left < 0 ? 0 : left > 63 ? 63 : left);
+    }
     if (s->rules) {
         r->score -= rt_penalty(s->rules, &s->rs);
         r->major = rt_major(s->rules, &s->rs, c);

@@ -59,11 +59,15 @@ def loadout(sim, stage):
             "research_card_ids": []}
 
 
+def npc_rows(sim, stage):
+    row = sim.d.difficulty(sim.s["idol"], sim.s["produce_id"], STEP_TAIL[stage])
+    return sorted(sim.d.npc_groups.get(row["produceExamBattleNpcGroupId"], ()), key=lambda r: r["number"])
+
+
 def npc_scores(sim, stage, stream):
     """Each rival's score: fixed where scoreMin = scoreMax, else uniform in the range."""
-    row = sim.d.difficulty(sim.s["idol"], sim.s["produce_id"], STEP_TAIL[stage])
     out = []
-    for r in sorted(sim.d.npc_groups.get(row["produceExamBattleNpcGroupId"], ()), key=lambda r: r["number"]):
+    for r in npc_rows(sim, stage):
         lo, hi = int(r.get("scoreMin") or 0), int(r.get("scoreMax") or 0)
         out.append(lo if hi <= lo else lo + stream.uniform(hi - lo + 1))
     return out
@@ -137,29 +141,33 @@ def master_unlocked():
 SHORT_SEARCH_SECONDS = 30.0
 
 
-def split_ruleset(split):
+def split_ruleset(split, goal=None, extra=()):
     """The 控分 rules of ``split`` ({vocal|dance|visual: [lo, hi]} whole percent of the exam's own score, in
     ``GakumasCLI.scenario.timeline.split_check``'s form) for the native search, None without one.
     """
-    if not split:
+    if not (split or goal or extra):
         return None
     from GakumasCLI.native import native_search as N
     from GakumasCLI.scenario import timeline as TL
     ns = searcher()
     if not ns.rules_ok or N.timeline_version(ns.nat.lib) < 2:
         raise RuntimeError("服务器上的引擎不支持控分（gk_timeline_version 2 以前的内核）")
-    return TL.RuleSet(TL.split_rules(split))
+    return TL.RuleSet(TL.split_rules(split or {}) + TL.goal_rules(goal) + list(extra))
 
 
-def plan(session, budget=2.0, search_seed=182, split=None, transitions=None):
+class SearchError(RuntimeError):
+    """A native search returned a non-zero status, not an exam loss."""
+
+
+def plan(session, budget=2.0, search_seed=182, split=None, transitions=None, goal=None, *, extra=()):
     """The engine's line from the session's state (GNRPA on the native core, ``budget`` seconds): a list of actions;
     under ``split`` the line keeps the score's Vo / Da / Vi shares in its ranges where it can.
     """
     from GakumasCLI.native.native_search import decode_actions  # noqa: F401
     limit = {"transitions": int(transitions)} if transitions else {"deadline": float(budget)}
-    path, st = searcher().policy_search(session, seed=int(search_seed), rules=split_ruleset(split), **limit)
+    path, st = searcher().policy_search(session, seed=int(search_seed), rules=split_ruleset(split, goal, extra), **limit)
     if st.get("status") != 0:
-        return []
+        raise SearchError(f"审查引擎未能生成路线（状态 {st.get('status')}）")
     return [list(a) if a[0] != "select" else ["select", list(a[1])] for a in path]
 
 
@@ -178,11 +186,11 @@ def split_distance(parts, split):
     return out
 
 
-def search_line(session, budget=SHORT_SEARCH_SECONDS, split=None, search_seed=182):
+def search_line(session, budget=SHORT_SEARCH_SECONDS, split=None, search_seed=182, goal=None):
     """``plan`` on a copy of the session, and where its line ends when followed: {line, finished, score, parts,
     shares, stamina, split_distance}.
     """
-    line = plan(session.clone(), budget, search_seed, split)
+    line = plan(session.clone(), budget, search_seed, split, goal=goal)
     end = session.clone()
     for a in line:
         if end.finished:

@@ -60,10 +60,16 @@ def milestone_value(node, field):
         return node.debuff_count()
     if field in SHARE_FIELDS:
         return split_shares(st)[SHARE_FIELDS.index(field)]
+    if field in MISSION_FIELDS:
+        hits = [n for _, n in getattr(st, "tops_missions", None) or ()]
+        slot = MISSION_FIELDS.index(field)
+        return int(hits[slot]) if slot < len(hits) else 0
     return int(getattr(st, field, 0) or 0)
 
 
 SHARE_FIELDS = ("share_vocal", "share_dance", "share_visual")
+MISSION_FIELDS = ("mission1", "mission2", "mission3")
+_COMPUTED_FIELDS = frozenset(COUNT_FIELDS + SHARE_FIELDS + MISSION_FIELDS)
 SPLIT_KEYS = ("vocal", "dance", "visual")
 SPLIT_LABELS = {"vocal": "Vo", "dance": "Da", "visual": "Vi"}
 SPLIT_WEIGHT = 10 ** 9
@@ -308,18 +314,30 @@ def goal_rules(goal):
     rules = [dict(base, mode="ms_goal", field="score", op=">=", value=int(goal["target"]),
                   weight=float(GOAL_TARGET_WEIGHT))]
     if goal["mode"] != "score":
+        for m in goal.get("missions") or ():
+            rules.append(dict(base, field=MISSION_FIELDS[int(m["number"]) - 1], op=">=", value=int(m["threshold"]),
+                              weight=float(m["weight"]) / int(m["threshold"])))
         rules.append(dict(base, field="stamina", op=">=", value=int(goal.get("max_stamina") or 100),
-                          weight=float(GOAL_STAMINA_WEIGHT)))
-        rules.append(dict(base, field="score", op="<=", value=int(goal["target"]), weight=GOAL_CLIP_WEIGHT))
+                          weight=float(goal.get("stamina_weight", GOAL_STAMINA_WEIGHT))))
+        clip = float(goal.get("clip_weight", GOAL_CLIP_WEIGHT))
+        if clip:
+            rules.append(dict(base, field="score", op="<=", value=int(goal["target"]), weight=clip))
     return rules
 
 
 def goal_report(state, goal):
-    """What a line's final state gives against ``goal``: {score, target, reached, short, stamina, max_stamina}."""
+    """What a line's final state gives against ``goal``: {score, target, reached, short, stamina, max_stamina}; and, for
+    a goal with tasks, ``missions`` -- [{number, done, rerolls}] by the counts the state ends with."""
     score = int(getattr(state, "score", 0) or 0)
-    return {"score": score, "target": int(goal["target"]), "reached": score >= int(goal["target"]),
-            "short": max(0, int(goal["target"]) - score), "stamina": int(getattr(state, "stamina", 0) or 0),
-            "max_stamina": goal.get("max_stamina")}
+    out = {"score": score, "target": int(goal["target"]), "reached": score >= int(goal["target"]),
+           "short": max(0, int(goal["target"]) - score), "stamina": int(getattr(state, "stamina", 0) or 0),
+           "max_stamina": goal.get("max_stamina")}
+    if goal.get("missions"):
+        hits = [n for _, n in getattr(state, "tops_missions", None) or ()]
+        out["missions"] = [{"number": int(m["number"]), "rerolls": int(m["rerolls"]),
+                            "done": int(m["number"]) <= len(hits) and hits[int(m["number"]) - 1] >= int(m["threshold"])}
+                           for m in goal["missions"]]
+    return out
 ROOT_MODES = ("off", "wave1", "diverse", "scored")
 
 # budget field: (kind, low, high)
@@ -1207,7 +1225,7 @@ class RuleSet:
                     continue
             elif row[0] not in (_M_MSH, _M_MSS) or not _active(row, turn, left):
                 continue
-            x = (milestone_value(node, row[7]) if row[7] in COUNT_FIELDS or row[7] in SHARE_FIELDS
+            x = (milestone_value(node, row[7]) if row[7] in _COMPUTED_FIELDS
                  else int(getattr(st, row[7], 0) or 0))
             short = max(0, row[9] - x) if row[8] == ">=" else max(0, x - row[9])
             if short > 0:
@@ -1240,7 +1258,7 @@ class RuleSet:
             elif row[0] == _M_MSH and (rs.failed >> k) & 1:
                 p = _sat_add(p, row[11])
             elif row[0] == _M_MSG and node.finished:
-                x = (milestone_value(node, row[7]) if row[7] in COUNT_FIELDS or row[7] in SHARE_FIELDS
+                x = (milestone_value(node, row[7]) if row[7] in _COMPUTED_FIELDS
                      else int(getattr(node.state, row[7], 0) or 0))
                 short = row[9] - x if row[8] == ">=" else x - row[9]
                 if short > 0:
@@ -1298,6 +1316,8 @@ def describe_rule(rule, limit=None):
     if rule["mode"] in ("ms_end", "ms_goal") and rule.get("goal"):
         if rule.get("field") == "stamina":
             return "目标：结束时体力尽量多"
+        if rule.get("field") in MISSION_FIELDS:
+            return f"目标：完成任务 {MISSION_FIELDS.index(rule['field']) + 1}"
         return f"目标：分数 {rule['op']} {int(rule['value']):,}" + ("（超出部分不计）" if rule["op"] == "<=" else "")
     if rule["mode"] == "ms_end":
         key = str(rule.get("field") or "")[6:]

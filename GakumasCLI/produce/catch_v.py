@@ -153,6 +153,10 @@ def route_decision(route, step, age, triangle_steps=(), candidates=(), produce=N
         opts = [{"id": lead, "rating": 0}]
     tris = (route.get("option_triangles") or {}).get(step) or {}
     clear = (route.get("option_clear") or {}).get(step) or {}
+    nxt = (route.get("option_next") or {}).get(step) or {}
+    for o in opts:
+        if nxt.get(o["id"]) is not None:
+            o["next"] = int(nxt[o["id"]])
     if clear:
         top = max((c.get("rating") for c in clear.values() if c.get("rating") is not None), default=None)
         for o in opts:

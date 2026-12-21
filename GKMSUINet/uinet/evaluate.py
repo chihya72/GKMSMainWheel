@@ -33,6 +33,8 @@ H6_IDOL = "i_card-shro-3-007"
 H6_GEN = 60
 H7_TPL = 4
 H7_SEEDS = 2
+HN_SETS = {"N1": "nia", "J1": "hajime", "L1": "lesson"}
+HN_SEEDS = {"N1": 8, "J1": 8, "L1": 4}
 # fixed before G0: two SSR idol cards per archetype with no round in pool.v3, by sha1("H7/held/" + id)
 HELD_IDOLS = ("i_card-kcna-3-002", "i_card-fktn-3-013", "i_card-atbm-3-012", "i_card-hski-3-019",
               "i_card-ttmr-3-018", "i_card-kcna-3-007", "i_card-ttmr-3-015", "i_card-hski-3-002",
@@ -71,6 +73,17 @@ def _seeds(key, own, n=SEEDS):
 
 def games(set_name, pool=None, idol=None):
     """[(game id, loadout, start)] of a set; start = None or (history item key, decision index)."""
+    if set_name in HN_SETS:
+        out = []
+        for it in loadouts.load(loadouts.POOL_HN):
+            if not it["held_out"] or it["kind"] != HN_SETS[set_name]:
+                continue
+            for s in _seeds(it["key"], it["loadout"].get("seed"), HN_SEEDS[set_name]):
+                gid = f"{set_name}/{it['key']}/{s}"
+                INFO[gid] = {"idol": it["idol"], "tpl": it["key"], "real": True, "kind": it["kind"],
+                             "score_cap": it.get("score_cap")}
+                out.append((gid, dict(it["loadout"], seed=s), None))
+        return out
     pool = pool or loadouts.load()
     held = [it for it in pool if it["held_out"]]
     out = []
@@ -505,7 +518,7 @@ def _info(gid):
     """INFO of a game id, rebuilding its set's definition once when a row predates the idol / tpl fields."""
     if gid not in INFO:
         set_name = gid.split("/")[0]
-        if set_name in ("H1", "H2", "H4", "H5", "H6", "H7", "H8"):
+        if set_name in ("H1", "H2", "H4", "H5", "H6", "H7", "H8") or set_name in HN_SETS:
             games(set_name)
         elif set_name == "HC":
             games("HC", idol=gid.split("/")[1])
@@ -611,7 +624,7 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("out")
     r.add_argument("--arm", required=True, choices=("T", "K", "N", "R"))
-    r.add_argument("--set", required=True, choices=("H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "HC"))
+    r.add_argument("--set", required=True, choices=("H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "HC", "N1", "J1", "L1"))
     r.add_argument("--idol", help="HC: the idol card")
     r.add_argument("--model")
     r.add_argument("--workers", type=int, default=2)

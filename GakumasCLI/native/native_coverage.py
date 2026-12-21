@@ -118,10 +118,9 @@ def _by_type(table):
 
 def report():
     from GakumasCLI.native.gen_tables import CORE_EFFECT_TYPES
-    from GakumasCLI.native.diffrun import PYTHON_ONLY_CARDS
     py_eff, core_eff = set(CORE_EFFECT_TYPES), core_effect_types()
     py_grow, core_grow = python_grow_types(), core_grow_types()
-    out = {"effects": [], "grows": [], "cards": [], "neither": [], "refused": [], "deferred": []}
+    out = {"effects": [], "grows": [], "neither": [], "refused": [], "deferred": []}
     reach, deferred = reachable_ids()
 
     def no_branch(kind, t, ids):
@@ -147,8 +146,7 @@ def report():
             out["grows"].append({"type": t, "rows": len(ids), "example": ids[0]})
         elif t not in core_grow:
             no_branch("grow", t, ids)
-    out["cards"] = [{"card": k, "why": v} for k, v in sorted(PYTHON_ONLY_CARDS.items())]
-    out["missing"] = len(out["effects"]) + len(out["grows"]) + len(out["cards"])
+    out["missing"] = len(out["effects"]) + len(out["grows"])
     out["gate_fail"] = out["missing"] + sum(1 for r in out["refused"] if not r["known"])
     return out
 
@@ -160,8 +158,6 @@ def main(argv=None):
         print(f"EFFECT {e['type']} rows {e['rows']} e.g. {e['example']}")
     for g in rep["grows"]:
         print(f"GROW {g['type']} rows {g['rows']} e.g. {g['example']}")
-    for c in rep["cards"]:
-        print(f"CARD {c['card']} ({c['why']})")
     for r in rep["refused"]:
         print(f"REFUSED {r['kind']} {r['type']} rows {r['rows']} reachable {r['reachable']} e.g. {r['example']}"
               + (" (known)" if r["known"] else ""))
@@ -170,8 +166,7 @@ def main(argv=None):
               f"{d['kind']} {d['type']} rows {d['rows']} reachable {d['deferred']} e.g. {d['example']}")
     for n in rep["neither"]:
         print(f"INFO no branch, no content reaches it: {n['kind']} {n['type']} rows {n['rows']} e.g. {n['example']}")
-    print(f"MISSING {rep['missing']} (effect types {len(rep['effects'])}, grow types {len(rep['grows'])}, "
-          f"python-only cards {len(rep['cards'])})")
+    print(f"MISSING {rep['missing']} (effect types {len(rep['effects'])}, grow types {len(rep['grows'])})")
     print("GATE OK" if not rep["gate_fail"] else f"GATE FAIL {rep['gate_fail']}")
     if "--json" in argv:
         Path(argv[argv.index("--json") + 1]).write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -496,6 +496,11 @@ def hif_star_gain(round2, star_permil=500):
     return math.ceil(_piecewise(round2, HIF_STAR_GAIN)) * (1000 + int(star_permil)) // 1000
 
 
+def hif_point(mid1, final=0):
+    """本戦总分: the Mid1 score x 1.2, rounded down, plus the Final score (hif_rating's ``round1`` with FINAL 0)."""
+    return mid1 * 12 // 10 + final
+
+
 def hif_rating(params, pre_round2_star, round1, round2, star_permil=500):
     """The H.I.F rating (the End response's user_produce_progress.produce_score): ``params`` at the 本戦 end, the stars
     before the Final, the Mid1 point (score x 1.2) and the Final score.
@@ -514,7 +519,7 @@ HIF_FULL_SCORES = (1_400_000, 2_400_000)
 def hif_rating_full(params, pre_round2_star, star_permil=500):
     """The H.I.F rating with both 本戦 auditions at HIF_FULL_SCORES (hif_rating)."""
     r1, r2 = HIF_FULL_SCORES
-    return hif_rating(params, pre_round2_star, r1 * 12 // 10, r2, star_permil)
+    return hif_rating(params, pre_round2_star, hif_point(r1), r2, star_permil)
 
 
 def rank_of(rating):

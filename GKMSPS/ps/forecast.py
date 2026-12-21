@@ -16,12 +16,14 @@ from GKMSPS.ps.data import ATTRS, data, name
 from GKMSPS.ps.rng import Rng
 from GKMSPS.ps.server_state import LiveServer, formation_of, import_state, main_sim
 from GKMSPS.ps.sim import MAIN, SELECTION, Sim
+from GKMSPS.ps import targets
+from GakumasCLI.produce import produce_effects as pe
 
 FORMAT = "gkms.ps.forecast.v1"
 STRONG = "dance"
 TRANSITIONS = None
 SEARCH_TRANSITIONS = 120_000
-FULL_MAIN = {"mid1": 1_400_000, "final": 2_400_000}
+FULL_MAIN = dict(zip(("mid1", "final"), pe.HIF_FULL_SCORES))
 ROLLOUTS = 12
 OBJECTIVE = "full"
 LOW_STAMINA_PCT = 40
@@ -118,6 +120,33 @@ def attr_order(sim):
 CAP_MARGIN = {SELECTION: 600, MAIN: 200}
 RATING_CAP = 3200
 FREE_ORDER = ("present", "shop", "customize", "activity")
+GUARD_MARGIN = 40
+
+
+def next_audition(sim):
+    """(stage, step) of the first audition after the current step of the produce ``sim`` is in, or (None, None)."""
+    days = sim._days()
+    now = int(sim.s.get("step") or 0)
+    head = (sim.s.get("queue") or [{}])[0]
+    if head.get("t") in ("passed", "lost") or (now in days and str(days[now][0]).startswith("audition:")
+                                               and days[now][0].split(":")[1] in sim.s["auditions"]):
+        now += 1
+    for n in sorted(days):
+        if n >= now and str(days[n][0]).startswith("audition:"):
+            return days[n][0].split(":", 1)[1], n
+    return None, None
+
+
+def guard_attr(sim):
+    """the attribute to train before the nearest audition -- the furthest under its 審査基準 + GUARD_MARGIN, relative to the
+    line -- or None when every parameter is clear of it."""
+    stage, _step = next_audition(sim)
+    if stage is None:
+        return None
+    crit = sim._criteria(stage)
+    p = sim.s["params"]
+    short = [(1.0 - p[a] / crit[a], -ATTRS.index(a), a) for a in ATTRS if crit.get(a) and p[a] < crit[a] + GUARD_MARGIN]
+    return max(short)[2] if short else None
 
 
 class Policy:
@@ -140,12 +169,20 @@ class Policy:
 
     def day(self, sim, opts, ok, pol):
         s = sim.s
-        attr = self.train(sim)
+        need = guard_attr(sim)
+        attr = need or self.train(sim)
         rest = [j for j in ok if opts[j].get("do") == "refresh"]
+        if need is not None:
+            les = [j for j in ok if opts[j].get("do") in ("lesson", "school") and opts[j].get("attr") == need]
+            if les:
+                sp = [j for j in les if "（SP）" in str(opts[j].get("label") or "")]
+                return (sp or les)[0]
         if any(o.get("do") == "lesson" for o in opts):
             sp = [j for j in ok if opts[j].get("do") == "lesson" and "（SP）" in opts[j]["label"]
                   and s["params"][opts[j]["attr"]] < RATING_CAP - CAP_MARGIN.get(s["produce_id"], 0)]
             if sp:
+                if self._order is None:
+                    self.train(sim)
                 return min(sp, key=lambda j: self._order.index(opts[j]["attr"]))
             want = [j for j in ok if opts[j].get("do") == "lesson" and opts[j].get("attr") == attr]
             if want:
@@ -224,16 +261,42 @@ def _choice(o):
     return o.get("do") + (":" + o["attr"] if o.get("attr") else "")
 
 
-def play(sim, policy, pol, line=None):
+def play(sim, policy, pol, line=None, exams=None, opening=None):
     """``policy`` plays ``sim`` to its end (or to a decision it cannot take)."""
     n = 0
     while not sim.s["done"] and sim.s["queue"] and n < 5000:
         n += 1
         if sim.s["queue"][0]["t"] == "exam":
+            t = sim.s["queue"][0]
+            if exams is not None:
+                exams.append({"produce_id": sim.s["produce_id"], "stage": t["stage"],
+                              "params": dict(sim.s["params"]), "growth": dict(sim.s["growth"])})
             if policy.transitions:
-                sim.exam_auto(transitions=policy.transitions)
+                from GKMSPS.ps import autoplay as AP, exam as X
+                skipped = opening is None and isinstance(policy, AP.RulePolicy) and AP.prepare_exam(sim, policy.st)[0]
+                if not skipped:
+                    start = len(sim.s["actions"])
+                    try:
+                        if opening is None:
+                            sim.exam_auto(transitions=policy.transitions)
+                        else:
+                            sim.play_exam_line(opening)
+                    except X.SearchError:
+                        return "engine"
+                    status = sim.s["ui"]["search_status"]
+                    if status != "complete":
+                        return status
+                    if exams is not None and len(sim.s["actions"]) > start:
+                        exams[-1]["first"] = sim.s["actions"][start].get("exam")
+                opening = None
             else:
                 sim.exam_assume(*full_score(sim, sim.s["queue"][0]))
+            if exams is not None:
+                rec = (sim.s.get("exam_pending") or sim.s["auditions"].get(t["stage"])
+                       or sim.s["auditions"].get(t["stage"] + "_lost") or {})
+                exams[-1]["parts"] = list(rec.get("parts") or [])
+                exams[-1].update(score=rec.get("score"), stamina=rec.get("end_stamina", sim.s["stamina"]),
+                                 drinks_left=rec.get("drinks_left", len(sim.s["drinks"])))
             continue
         dec = sim.decision()
         if dec is None:
@@ -253,36 +316,95 @@ def play(sim, policy, pol, line=None):
         else:
             i = policy.other(sim, dec, opts, ok)
         sim.act(i)
+    return None if sim.s["done"] else "unfinished"
 
 
 def rollout_root(base, k):
     return hashlib.sha256(ROOT + b"|" + base + b"|" + str(int(k)).encode()).digest()
 
 
-def rollout(sim, first, policy, k):
-    """Choice ``first`` of the current decision, then ``policy`` to the produce's end (a 選抜 on into a 本戦):
-    {rating, grade, outcome, line}."""
+def rollout(sim, first, policy, k, attr_floor=0, auto_split=False, *, opening=None):
+    """Choice ``first`` of the current decision (None: the state as it is), then ``policy`` to the produce's end (a 選抜 on
+    into a 本戦): {rating, grade, outcome, line}; "next_level" (attr_control.next_level of the nearest audition after
+    the decision, with GUARD_MARGIN) and "end" (the parameters at the end)"""
+    from GakumasCLI.produce import attr_control as AC
+    from GKMSPS.ps import autoplay as AP
     root = rollout_root(bytes.fromhex(sim.s["root"]), k)
     f = fork(sim, root)
     pol = Rng(root)("forecast/policy")
-    line = [[f.s["produce_id"], f.s["step"], _choice(f.options()[first])]]
-    f.act(first)
-    play(f, policy, pol, line)
+    stage0, _step0 = next_audition(f) if f.s["queue"] and f.s["queue"][0]["t"] != "exam" else (
+        f.s["queue"][0]["stage"] if f.s["queue"] else None, None)
+    pid0 = f.s["produce_id"]
+    floors = AC.floors_of(attr_floor)
+    if isinstance(policy, Policy) and (floors or (f.s.get("ui") or {}).get("auto")):
+        st = f.auto_settings()
+        st.update(attr_floor=AC.floors_doc(floors) or 0, auto_split=bool(auto_split))
+        if policy.attr != first_attr(f):
+            st["form"] = "strong"
+        policy = AP.RulePolicy(f, st, policy.transitions, attr=policy.attr)
+    if isinstance(policy, AP.RulePolicy):
+        f.set_auto_settings(policy.st)
+    crit0 = f._criteria(stage0) if stage0 else None
+    exams = []
+    if first is None:
+        line = []
+    else:
+        line = [[f.s["produce_id"], f.s["step"], _choice(f.options()[first])]] if f.s["queue"][0]["t"] == "day" else []
+        f.act(first)
+    failure = play(f, policy, pol, line, exams, opening)
+    if failure:
+        return {"failure": failure}
     res = f.s.get("result") or {}
     end = f
     if res.get("outcome") == "selection_memory":
         end = _quiet(Sim.honsen(res["selection_memory"], root=hashlib.sha256(root + b"|honsen").hexdigest()))
-        play(end, policy, pol, line)
+        if isinstance(policy, AP.RulePolicy):
+            end.set_auto_settings(policy.st)
+        failure = play(end, policy, pol, line, exams)
+        if failure:
+            return {"failure": failure}
         res = end.s.get("result") or {}
     rating = res.get("rating") if res.get("outcome") == "memory" else None
+    params = {a: float(end.s["params"][a]) for a in ATTRS}
+    sel = []
+    if floors and auto_split and not policy.transitions:
+        for e in exams:
+            if e["produce_id"] == SELECTION and AC.AUDITION_OF.get(e["stage"]) and sum(e.get("parts") or ()) > 0:
+                tot = sum(e["parts"])
+                r = AC.SELECTION_REWARD[AC.AUDITION_OF[e["stage"]]][1]
+                sel.append((e["stage"], r, [x / tot for x in e["parts"]], [1 + e["growth"][a] / 1000 for a in ATTRS]))
+        if sel:
+            natural = dict(params)
+            params = AC.allocate(params, sel, floors, limit=end.s.get("limit"))["end"]
     full = None
     if rating is not None:
-        from GakumasCLI.produce import produce_effects as pe
         es = end.s
         star = (es["auditions"].get("final") or {}).get("star_before", es["star"])
-        full = pe.hif_rating_full([es["params"][a] for a in ATTRS], star, es["star_permil"])
-    return {"rating": rating, "full": full, "grade": res.get("grade") if rating is not None else None,
-            "grade_full": _grade(full), "outcome": res.get("outcome") or "unfinished", "line": line}
+        full = pe.hif_rating_full([params[a] for a in ATTRS], star, es["star_permil"])
+    out = {"rating": rating, "full": full, "grade": res.get("grade") if rating is not None else None,
+           "grade_full": _grade(full), "outcome": res.get("outcome") or "unfinished", "line": line,
+           "end": {a: round(params[a]) for a in ATTRS}}
+    if policy.transitions:
+        a = end.s["auditions"]
+        if rating is not None and (a.get("mid1") or {}).get("score") is None:
+            return {"failure": "missing_round1"}
+        rank = targets.standings(a.get("mid1"), a.get("final")) if end.s["produce_id"] == MAIN else None
+        out["win"] = (rank["lead"] > 0 if rank and not rank["tied"] else None) if rating is not None else False
+        out["mid1"] = (a.get("mid1") or {}).get("score") if end.s["produce_id"] == MAIN else None
+        out["final"] = (a.get("final") or {}).get("score") if end.s["produce_id"] == MAIN else None
+        if exams:
+            out["opening"] = exams[0]
+    if stage0 and crit0:
+        hit = next((e for e in exams if e["produce_id"] == pid0 and e["stage"] == stage0), None)
+        level, short, gap = AC.next_level(hit["params"], crit0, GUARD_MARGIN) if hit else (0, crit0, 3)
+        out["next_level"] = level
+        out["next_units"] = AC.next_units(level, short, gap)
+    if floors:
+        out["floor_ok"] = rating is not None and AC.floors_ok(params, floors)
+        if sel:
+            out["selection"] = [[n, r, [round(x, 4) for x in sh], [round(x, 4) for x in m]] for n, r, sh, m in sel]
+            out["end_natural"] = {a: round(natural[a]) for a in ATTRS}
+    return out
 
 
 def _grade(rating):
@@ -298,9 +420,13 @@ def _quantile(xs, q):
     return xs[min(len(xs) - 1, max(0, int(round(q * (len(xs) - 1)))))] if xs else None
 
 
+def valid(result):
+    return result is not None and not result.get("failure")
+
+
 def summary(results, key="full"):
     gkey = "grade_full" if key == "full" else "grade"
-    results = [r for r in results if r is not None]
+    results = [r for r in results if valid(r)]
     vals = [r[key] or 0 for r in results]
     rated = [r[key] for r in results if r[key] is not None]
     grades = {}
@@ -317,7 +443,7 @@ def summary(results, key="full"):
 
 def paired(results, base, key="full"):
     """The mean and standard error of the rating difference to ``base``, rollout by rollout (same roots)."""
-    d = [(a[key] or 0) - (b[key] or 0) for a, b in zip(results, base) if a is not None and b is not None]
+    d = [(a[key] or 0) - (b[key] or 0) for a, b in zip(results, base) if valid(a) and valid(b)]
     n = len(d)
     if n < 2:
         return {"diff": round(sum(d) / n) if n else 0, "se": None}
@@ -353,52 +479,144 @@ def jobs_of(sim, forms, strong):
     return opts, cands, attrs
 
 
+def _ends(results):
+    """P10 / P50 / P90 of each attribute at the end over ``results``."""
+    done = [r for r in results if valid(r) and r.get("end")]
+    return {a: [_quantile([r["end"][a] for r in done], q) for q in (0.1, 0.5, 0.9)] for a in ATTRS} if done else None
+
+
+def assess(results, objective, target, has_next, floors, searched=True):
+    """Display statistics and an unrounded ordering key."""
+    from collections import Counter
+    key = "full" if objective == "full" or not searched else "rating"
+    done = [r for r in results if valid(r)]
+    n = len(done)
+    row = summary(done, key)
+    row.update(failures=len(results) - n,
+               errors=dict(Counter((r or {}).get("failure", "worker") for r in results if not valid(r))),
+               simulated=summary(done, "rating" if key == "full" else "full"), ends=_ends(done))
+    clear = sum((r.get("next_level") or 0) >= 1 for r in done) if has_next else 0
+    floor = sum(bool(r.get("floor_ok")) for r in done) if floors else 0
+    if has_next:
+        row.update(clear_count=clear, clear_share=round(clear / n, 2) if n else None)
+    if floors:
+        row.update(floor_count=floor, floor_share=round(floor / n, 2) if n else None)
+    if objective == "clear":
+        hits = [r["win"] for r in done if r.get("win") is not None]
+    elif objective in ("full", "rating"):
+        hits = None
+    else:
+        hits = [(r[key] or 0) >= target for r in done]
+    row.update(hit=sum(hits) if hits is not None else None, known=len(hits) if hits is not None else 0)
+    if not n or hits == []:
+        return row, None
+    short = sum(r.get("next_units", 0) for r in done) / n if has_next and not clear else 0
+    rank = (clear / n, short, floor / n)
+    if hits is not None:
+        rank += (sum(hits) / len(hits), row["p10"])
+    return row, rank + (sum(r[key] or 0 for r in done) / n,)
+
+
 def forecast(sim, forms=("normal", "strong"), rollouts=ROLLOUTS, transitions=TRANSITIONS, strong=STRONG, run=None,
-             objective=OBJECTIVE):
+             objective=OBJECTIVE, attr_floor=0, auto_split=False, target_rating=30000):
     """Every enabled choice of the current day decision under each form: {format, produce_id, step, options, forms:
     {form: {attr, rows: [{choice, label, mean, se, p10, p50, p90, finished, grades}], best, line}}, seconds}.
     """
+    from GakumasCLI.produce import attr_control as AC
+    target = targets.threshold(objective, target_rating)
+    if (objective == "clear" or transitions is not None) and (type(transitions) is not int or transitions <= 0):
+        raise ValueError("实战推演需要正整数搜索预算")
+    if type(rollouts) is not int or rollouts < 1:
+        raise ValueError("推演次数应为正整数")
+    floors, errors = AC.floors_check(attr_floor)
+    if errors:
+        raise ValueError("，".join(errors))
+    if type(auto_split) is not bool:
+        raise ValueError("自动控分须为布尔值")
     t0 = time.time()
     dec = sim.decision()
     if dec is None or dec["kind"] != "day":
         return None
     opts, cands, attrs = jobs_of(sim, forms, strong)
-    jobs = [(form, j, k) for form in attrs for j in cands for k in range(int(rollouts))]
+    jobs = [(form, j, k) for form in attrs for j in cands for k in range(rollouts)]
+    auto = bool(auto_split and floors)
+    extra = ((AC.floors_doc(floors), auto) if floors else ())
     if run is None:
-        results = [rollout(sim, j, Policy(attrs[form], transitions), k) for form, j, k in jobs]
+        results = [rollout(sim, j, Policy(attrs[form], transitions), k, floors or 0, auto) for form, j, k in jobs]
     else:
-        results = run(sim.to_json(), [(attrs[form], j, k, transitions) for form, j, k in jobs])
+        results = run(sim.to_json(), [(attrs[form], j, k, transitions) + extra for form, j, k in jobs])
     s = sim.s
+    stage, step = next_audition(sim)
     out = {"format": FORMAT, "produce_id": s["produce_id"], "step": s["step"], "strong": strong, "objective": objective,
+           **({"attr_floor": AC.floors_doc(floors), "auto_split": auto} if floors else {}),
+           **({"next": {"stage": stage, "step": step, "criteria": sim._criteria(stage)}} if stage else {}),
            "options": [o["label"] for o in opts], "rollouts": int(rollouts),
            "exams": "searched" if transitions else "full", "transitions": transitions, "forms": {}}
+    out["target"] = target
     by = {}
-    for (form, j, k), r in zip(jobs, results):
+    for (form, j, k), r in zip(jobs, results, strict=True):
         by.setdefault((form, j), []).append(r)
     for form, attr in attrs.items():
-        rows = []
+        rows, scores = [], {}
         for j in cands:
-            row = summary(by[(form, j)], objective)
-            row.update(choice=_choice(opts[j]), label=opts[j]["label"], index=j,
-                       simulated=summary(by[(form, j)], "rating" if objective == "full" else "full"))
+            row, score = assess(by[(form, j)], objective, target, stage, floors, searched=bool(transitions))
+            row.update(choice=_choice(opts[j]), label=opts[j]["label"], index=j)
+            if score is not None:
+                scores[j] = score
             rows.append(row)
-        best = max(rows, key=lambda r: (r["n"] > 0, r["mean"]))
+        ranking = sorted(scores, key=scores.get, reverse=True)
+        best = ranking[0] if ranking else None
+        top = by[(form, best)] if ranking else []
         for row in rows:
-            row["vs_best"] = paired(by[(form, row["index"])], by[(form, best["index"])], objective)
+            row["vs_best"] = paired(by[(form, row["index"])], top,
+                                    "full" if objective == "full" or not transitions else "rating")
         order = attr_order(sim)
         out["forms"][form] = {"attr": attr, "train": [attr] + [a for a in order if a != attr][:1],
-                              "rows": rows, "best": best["index"],
-                              "line": line_of(by[(form, best["index"])], (s["produce_id"], s["step"]))}
-    out["failed"] = sum(1 for r in results if r is None)
+                              "rows": rows, "best": best, "order": ranking,
+                              "line": line_of([r for r in top if valid(r)], (s["produce_id"], s["step"]))}
+    out["failed"] = sum(not valid(r) for r in results)
     out["seconds"] = round(time.time() - t0, 1)
+    return out
+
+
+ESTIMATE_ROLLOUTS = 8
+
+
+def estimate(sim, form="normal", attr_floor=0, auto_split=False, rollouts=ESTIMATE_ROLLOUTS, strong=STRONG):
+    """``auto_split``: after 自动控分), short_p50, auto_split {stage: split} (the 選抜 auditions still ahead, on the median end"""
+    from GakumasCLI.produce import attr_control as AC
+    floors = AC.floors_of(attr_floor)
+    auto = bool(auto_split and floors)
+    pol = Policy(form_attr(sim, form, strong), None)
+    res = [rollout(sim, None, pol, k, floors or 0, auto) for k in range(max(1, int(rollouts)))]
+    res = [r for r in res if valid(r)]
+    if not res:
+        raise ValueError("没有完整的三围推演结果")
+    head = sim.s["queue"][0] if sim.s["queue"] else {}
+    stage, step = (head.get("stage"), sim.s.get("step")) if head.get("t") == "exam" else next_audition(sim)
+    out = {"rollouts": len(res), "ends": _ends(res)}
+    if stage:
+        out["next"] = {"stage": stage, "step": step, "criteria": sim._criteria(stage),
+                       "clear_share": round(sum(1 for r in res if (r.get("next_level") or 0) >= 1) / len(res), 2)}
+    if floors:
+        out.update(line=AC.floors_doc(floors), share=round(sum(1 for r in res if r.get("floor_ok")) / len(res), 2),
+                   short_p50={a: max(0, floors[a] - out["ends"][a][1]) for a in ATTRS if floors.get(a)})
+        sel = next((r["selection"] for r in res if r.get("selection")), None)
+        if auto and sel:
+            natural = [r for r in res if r.get("end_natural")]
+            mid = {a: _quantile([r["end_natural"][a] for r in natural], 0.5) for a in ATTRS} if natural else None
+            if mid:
+                alloc = AC.allocate(mid, [tuple(x) for x in sel], floors)
+                out["auto_split"] = {n: AC.split_of(n, alloc, [tuple(x) for x in sel], floors) for n in alloc["moved"]}
     return out
 
 
 def run_job(state_json, job):
     """One rollout job of ``forecast``'s ``run`` (a worker process keeps the simulator data loaded)."""
-    attr, j, k, transitions = job
+    attr, j, k, transitions = job[:4]
     sim = Sim.from_json(state_json)
-    return rollout(sim, j, Policy(attr, transitions), k)
+    return rollout(sim, j, Policy(attr, transitions), k, job[4] if len(job) > 4 else 0,
+                   bool(job[5]) if len(job) > 5 else False)
 
 
 # -- command line ---------------------------------------------------------------------------------------------------
@@ -428,6 +646,8 @@ def main(argv):
     ap.add_argument("--transitions", type=int, default=TRANSITIONS,
                     help="play the auditions on the native search (that many transitions each) instead of at full scores")
     ap.add_argument("--strong", default=STRONG)
+    ap.add_argument("--objective", choices=(*targets.OBJECTIVES, "rating"), default=OBJECTIVE)
+    ap.add_argument("--target-rating", type=int, default=30000)
     ap.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args(argv[1:])
     pool = None
@@ -451,7 +671,8 @@ def main(argv):
                     print(json.dumps({"produce_id": pid, "step": step, "error": str(exc)}, ensure_ascii=False), flush=True)
                     tr.feed(frame)
                     continue
-                out = forecast(sim, rollouts=a.rollouts, transitions=a.transitions, strong=a.strong, run=run if pool else None)
+                out = forecast(sim, rollouts=a.rollouts, transitions=a.transitions, strong=a.strong, run=run if pool else None,
+                               objective=a.objective, target_rating=a.target_rating)
                 if out is not None:
                     out["played"] = (frame.get("decoded") or {}).get("step_type")
                     print(json.dumps(out, ensure_ascii=False), flush=True)

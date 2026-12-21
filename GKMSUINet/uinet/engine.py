@@ -73,9 +73,27 @@ def shuffle_pile(session, rnd):
         rnd.shuffle(session.deck.deck)
 
 
-def build(loadout, seed=None):
-    """(session, meta) of one H.I.F battle from a ``gkms.hif_loadout.v1`` document."""
+def kind_of(loadout):
+    """What a ``gkms.hif_loadout.v1`` document is a round of: "hif" (選抜試験 / 本戦), "nia" (a N.I.A audition),
+    "hajime" (a 初 mid or final audition, レジェンド included) or "lesson" (a 初 lesson played as a battle)."""
     setup()
+    from GakumasCLI.scenario import hajime, nia
+    if hajime.is_lesson_document(loadout):
+        return "lesson"
+    produce = loadout.get("produce_id") or "produce-008"
+    if nia.is_nia(produce):
+        return "nia"
+    if hajime.is_hajime(produce):
+        return "hajime"
+    return "hif"
+
+
+def build(loadout, seed=None):
+    """(session, meta) of one battle from a ``gkms.hif_loadout.v1`` document."""
+    setup()
+    if kind_of(loadout) != "hif":
+        from GakumasCLI.scenario.exam_loadout import build_produce_exam_session
+        return build_produce_exam_session(master(), loadout, seed)
     from GakumasCLI.scenario.hif import build_hif_loadout_session
     return build_hif_loadout_session(master(), loadout, seed)
 

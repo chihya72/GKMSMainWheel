@@ -127,6 +127,32 @@ def from_full_code(text):
     return parse(doc)
 
 
+def code(preset):
+    """GKMSCode A of a preset: its stages, through GKMSCode/gkmscode."""
+    from GKMSCode import gkmscode as GC
+    return GC.encode("sp", {"stages": parse(preset)["stages"]})
+
+
+def from_code(text, name=None):
+    """a preset from a GKMSCode A or a GKSP1: code (named ``name``, else 「未命名方案」 for a GKMSCode, which carries no name)."""
+    text = str(text or "").strip()
+    if text.startswith(SHARE_PREFIX):
+        preset = from_full_code(text)
+        return parse(dict(preset, name=name)) if name else preset
+    from GKMSCode import gkmscode as GC
+    try:
+        got = GC.read(text, kinds=("sp",))
+    except GC.CodeError as exc:
+        raise PresetError([str(exc)]) from None
+    return parse({"format": FORMAT, "name": name or "", "stages": got["doc"]["stages"]})
+
+
+def is_code(text):
+    """Whether ``text`` is a GKMSCode or a GKSP1: code (what ``from_code`` reads)."""
+    text = str(text or "").strip()
+    return text.startswith(SHARE_PREFIX) or text.startswith("Gkmscode")
+
+
 def short_code(preset):
     """SP- + 8 characters of the canonical document's sha256 (the same content, the same code)."""
     n = int(hashlib.sha256(canonical(parse(preset)).encode("utf-8")).hexdigest(), 16)
@@ -182,8 +208,12 @@ def summary(preset):
 def view(preset):
     """What a page lists for one preset: name, codes, one line per stage."""
     preset = parse(preset)
-    return {"name": preset["name"], "short": short_code(preset), "full": full_code(preset), "doc": preset,
-            "summary": summary(preset),
+    try:
+        shared = code(preset)
+    except Exception:                                          # noqa: BLE001
+        shared = None
+    return {"name": preset["name"], "code": shared, "short": short_code(preset), "full": full_code(preset),
+            "doc": preset, "summary": summary(preset),
             "stages": [{"key": k, "label": STAGE_LABELS[k], "text": cell_text(preset, k),
                         "set": bool(cell(preset, k))} for k in STAGES]}
 

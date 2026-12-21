@@ -39,8 +39,24 @@ CRITERIA = {"avoid": "改走能达标的", "stop": "停下等我", "ignore": "�
 SHOP_BUY = {"advice": "按方案 / 建议", "drinks": "只买饮料（算过值不值再买，满了丢算出来最不值的）",
             "must_only": "只买必拿 / 目标卡组的卡", "never": "不买卡"}
 SHOP_DELETE = {"plan": "按评分与保护", "gained": "删本战获得的卡（常规卡和支援卡发的都算）",
-               "gained_normal": "删本战获得的常规卡（支援卡发的不删）", "gained_support": "删本战支援卡发的卡"}
-GAINED_DELETES = ("gained", "gained_normal", "gained_support")
+               "gained_normal": "删本战获得的常规卡（支援卡发的不删）", "gained_support": "删本战支援卡发的卡",
+               "gained_refresh": "删本战获得的卡，删完刷新再看（常规卡和支援卡发的都算）",
+               "gained_normal_refresh": "删本战获得的常规卡，删完刷新再看（支援卡发的不删）",
+               "gained_support_refresh": "删本战支援卡发的卡，删完刷新再看"}
+GAINED_DELETES = ("gained", "gained_normal", "gained_support",
+                  "gained_refresh", "gained_normal_refresh", "gained_support_refresh")
+CHOICES = {
+    "event": ("外出 / 事件的选项", {"default": "自动（第一个不带干扰卡的）", "stop": "停下我选",
+                                 "1": "选第 1 个", "2": "选第 2 个", "3": "选第 3 个", "4": "选第 4 个"}),
+    "present": ("礼物（慰问品 / 粉丝礼物）里选哪个", {"default": "照「抓卡」「饮料三选一」", "stop": "停下我选",
+                                              "1": "选第 1 个", "2": "选第 2 个", "3": "选第 3 个"}),
+    "card": ("抓卡（课程 / 事件 / 支给的卡）", {"default": "照「抓卡」", "stop": "停下我选",
+                                         "1": "选第 1 张", "2": "选第 2 张", "3": "选第 3 张"}),
+    "drink": ("饮料（支给）", {"default": "照「饮料三选一」", "stop": "停下我选",
+                             "1": "选第 1 瓶", "2": "选第 2 瓶", "3": "选第 3 瓶"}),
+    "item": ("P道具（支给）", {"default": "停下我选（和以前一样）", "1": "选第 1 个", "2": "选第 2 个", "3": "选第 3 个"}),
+}
+ITABAG_ACTIONS = {"delete": "兔包删哪张", "change": "兔包变掉哪张", "duplicate": "兔包复制哪张", "upgrade": "兔包强化哪张"}
 SHOP_DRINKS = {"always": "有空位就买（饮料会触发支援卡加属性）；满了只在算出来不亏时换", "worth": "算下来值才买（只看审查分）"}
 SHOP_REFRESH = {0: "不刷新", 1: "最多刷新 1 次", 2: "最多刷新 2 次", 3: "最多刷新 3 次"}
 IDLE_TAP = {True: "开（认不出的画面一直点空白处）", False: "关"}
@@ -49,8 +65,18 @@ REFRESH_MIN_DRINK = 50
 CHANGE_TARGETS = {"plan": "按评分与保护（打了分或设了保护时）", "lowest": "变掉评分最低的",
                   "first_school": "变掉本战第一次授课换来的卡",
                   "advice": "按推荐（等搜索：拿和变掉都按算出来最好的那一对）",
-                  "gained": "变掉本战获得的卡（最早的那张）", "named": "变掉指定的卡（「指定变掉的卡」里第一张在牌组里的）"}
+                  "gained": "变掉本战获得的卡（最早的那张）",
+                  "named": "变掉指定的卡（第 N 次变卡放弃「指定变掉的卡」第 N 张；不在牌组里时取列表里第一张在牌组里的，再没有按评分）"}
 CHANGE_TARGETS_2 = dict({"same": "和第一次一样"}, **CHANGE_TARGETS)
+INTERVAL_ORDER = {"today": "照旧（饮料 / 按建议）",
+                  "spend": "先补体力到血线，再定制、补饮料，剩下的钱换卡 / 强化 / 买卡 / 刷新花光再走"}
+CUSTOMIZE_MODES = {"off": "不定制", "memory": "按回忆牌组补齐（同名卡照着开局已定制的那张）", "pick": "按我指定的卡和定制项"}
+CUSTOMIZE_PICKS_MAX = 12
+CUSTOMIZE_VISIT = 2
+SAFE_STAMINA_MAX = 99
+SPEND_REFRESHES = 10
+_DROPPED_ROUTE_KEYS = ("attr_floor", "auto_split")
+PACING_MAX = {"step_ms": 10000, "run_ms": 600000}
 # the memory's pages after the 本戦 (回忆变换: 重新生成 / 下一步)
 MEMORY_CARD = {"auto": "自动（直接下一步，不重新生成）", "stop": "停下等我（重新生成、选哪个你来）"}
 ATTR_PREFS = {"route": "按路线推荐", "vo": "Vo", "da": "Da", "vi": "Vi"}
@@ -233,7 +259,8 @@ PRESETS = [
             "普通"),
     _preset("pp_zemi", "全自动", "只走本战：选卡拿第一张、饮料等搜索，咨询和幕间只买算过的饮料，审查只跑快速轮、饮料全喝，"
             "打不到线用重来券；选拔你来", "老师周本战"),
-    _preset("pp_zemi_skip", "全自动，跳过下半场", "同上；下半场不搜索、每回合直接结束、不用重来券", "老师周本战", v1="pp_zemi",
+    _preset("pp_zemi_skip", "全自动，跳过下半场", "同上；下半场不搜索、每回合直接结束、不用重来券（会丢掉 S4+ 的机会）", "老师周本战",
+            v1="pp_zemi",
             exam__skip=["hif.main2"]),
 ]
 _BASE = migrate(_V1_BASE)
@@ -248,7 +275,7 @@ FORM = [
     ("stops.school_event", KINDS["school_event"], MODES, "事件", None),
     ("school.attr", "授業属性", ATTR_PREFS, "事件", None),
     ("school.tag", "授業标签", SCHOOL_TAGS, "事件", None),
-    ("stops.activity_event", KINDS["activity_event"], MODES, "事件", None),
+    ("choices.event", CHOICES["event"][0], CHOICES["event"][1], "事件", None),
     ("stops.card_pick", KINDS["card_pick"], MODES, "选卡与饮料", None),
     ("stops.card_change", KINDS["card_change"], MODES, "选卡与饮料", None),
     ("cards.change_target", "变卡变掉哪张", CHANGE_TARGETS, "选卡与饮料", None),
@@ -256,6 +283,10 @@ FORM = [
     ("stops.drink_pick", KINDS["drink_pick"], MODES, "选卡与饮料", None),
     ("stops.drink_discard", KINDS["drink_discard"], MODES, "选卡与饮料", None),
     ("reroll.mode", KINDS["reroll"], REROLL_MODES, "选卡与饮料", None),
+    ("choices.card", CHOICES["card"][0], CHOICES["card"][1], "选卡与饮料", None),
+    ("choices.drink", CHOICES["drink"][0], CHOICES["drink"][1], "选卡与饮料", None),
+    ("choices.present", CHOICES["present"][0], CHOICES["present"][1], "选卡与饮料", None),
+    ("choices.item", CHOICES["item"][0], CHOICES["item"][1], "选卡与饮料", None),
     ("stops.shop", KINDS["shop"], MODES, "咨询与幕间", None),
     ("stops.interval", KINDS["interval"], MODES, "咨询与幕间", None),
     ("stops.customize", KINDS["customize"], MODES, "咨询与幕间", None),
@@ -268,7 +299,8 @@ FORM = [
     ("exam.split_preset", "控分预设", None, "审查", None),
     ("exam.drinks", "审查饮料", EXAM_DRINKS, "审查", None),
     ("exam.budget", "审查搜索", EXAM_BUDGET, "审查", None),
-    ("exam.skip", "下半场", {(): "照常打", ("hif.main2",): "直接跳过（每回合结束，不用重来券）"}, "审查", ("zemi",)),
+    ("exam.skip", "下半场", {(): "照常打", ("hif.main2",): "直接跳过（每回合结束，不用重来券；会丢掉 S4+ 的机会）"}, "审查",
+     ("zemi",)),
     ("wait_seconds", "建议还在算时等几秒", None, "等待", None),
     ("idle_tap", "MAA 空闲点击", IDLE_TAP, "等待", None),
     ("memory", "回忆卡（回忆变换）", MEMORY_CARD, "等待", None),
@@ -324,9 +356,10 @@ def _diff(base, doc):
 
 
 # a document with any of these is v2
-_V2_KEYS = {"": ("mode", "wait_seconds", "interval", "idle_tap", "memory"), "route": ("criteria", "lesson_attr"),
+_V2_KEYS = {"": ("mode", "wait_seconds", "interval", "idle_tap", "memory", "pacing", "choices"),
+            "route": ("criteria", "lesson_attr", "attr_floor", "auto_split"),
             "shop": ("buy", "delete", "refresh_for_delete", "drinks", "refresh"),
-            "cards": ("change_target", "change_target_2", "change_cards"),
+            "cards": ("change_target", "change_target_2", "change_cards", "present_cards", "itabag"),
             "exam": ("budget", "drinks", "retry", "skip", "split_preset")}
 _V1_KEYS = {"": ("zemi", "conditions"), "shop": ("buy_cards",)}
 
@@ -376,8 +409,28 @@ def resolve(doc):
     full["format"] = FORMAT
     for k in ("id", "name", "note", "group"):
         full.pop(k, None)
+    route = full.get("route")
+    if isinstance(route, dict):
+        for k in _DROPPED_ROUTE_KEYS:
+            route.pop(k, None)
     validate(full)
     return full
+
+
+_OFF = ((("cards", "present_cards"), []), (("interval", "safe_stamina"), 0),
+        (("interval", "order"), "today"), (("pacing",), {"step_ms": 0, "run_ms": 0}),
+        (("interval", "customize_mode"), "off"))
+_OFF += tuple((("choices", k), "default") for k in CHOICES) + tuple(
+    (("cards", "itabag", a), []) for a in ITABAG_ACTIONS) + ((("cards", "itabag"), {}),)
+
+
+def _is_off(path, value, off):
+    """a switch at its off value (pacing all 0)."""
+    if value == off:
+        return True
+    if path == ("pacing",):
+        return isinstance(value, dict) and not any(value.values())
+    return False
 
 
 def compact(full):
@@ -387,6 +440,14 @@ def compact(full):
     for k in ("id", "name", "note", "group"):
         base.pop(k, None)
     d = _diff(base, {k: v for k, v in full.items() if k not in ("base", "format", "id", "name", "note", "group")})
+    for path, off in _OFF:
+        node = d
+        for k in path[:-1]:
+            node = node.get(k) if isinstance(node, dict) else None
+        if isinstance(node, dict) and path[-1] in node and _is_off(path, node[path[-1]], off):
+            del node[path[-1]]
+            if len(path) > 1 and not d[path[0]]:
+                del d[path[0]]
     return dict({"format": FORMAT, "base": base_id}, **d)
 
 
@@ -458,6 +519,8 @@ def form_view(doc, timelines=(), split_preset=None):
         node = full
         for k in path.split("."):
             node = node.get(k) if isinstance(node, dict) else None
+        if path.startswith("choices.") and node is None:
+            node = "default"
         if path == "exam.timeline":
             from GakumasCLI.scenario import timeline as TL
             opts = [[None, "无（默认）"]] + [[p["id"], p["name"]] for p in TL.PRESETS] + [list(t) for t in timelines]
@@ -603,12 +666,45 @@ def validate(full):
         e.append("cards.change_cards: 卡的列表（写 p_card-… 或 p_card-…+1）")
     if full.get("memory", "auto") not in MEMORY_CARD:
         e.append(f"memory: {' / '.join(MEMORY_CARD)}")
+    pc = cards.get("present_cards", [])
+    if not isinstance(pc, list) or any(not isinstance(k, str) or not _card_ok(k.split("+")[0]) for k in pc):
+        e.append("cards.present_cards: 卡的列表（差し入れ报价里有就拿；写 p_card-…）")
+    ib = cards.get("itabag", {})
+    if not isinstance(ib, dict) or any(a not in ITABAG_ACTIONS for a in ib):
+        e.append(f"cards.itabag: {{{' / '.join(ITABAG_ACTIONS)}: [卡]}}")
+    else:
+        for a, lst in ib.items():
+            if not isinstance(lst, list) or any(not isinstance(k, str) or not _card_ok(k.split("+")[0]) for k in lst):
+                e.append(f"cards.itabag.{a}: 卡的列表（写 p_card-… 或 p_card-…+1）")
+    ch = full.get("choices", {})
+    if not isinstance(ch, dict) or any(k not in CHOICES or v not in CHOICES[k][1] for k, v in ch.items()):
+        e.append("choices: " + "；".join(f"{k}: {' / '.join(v[1])}" for k, v in CHOICES.items()))
     iv = full.get("interval") or {}
-    for c in iv.get("customize") or ():
-        if not _card_ok(c):
+    cz = iv.get("customize") or []
+    if len(cz) > CUSTOMIZE_PICKS_MAX:
+        e.append(f"interval.customize: 最多 {CUSTOMIZE_PICKS_MAX} 项")
+    for c in cz:
+        if isinstance(c, dict):
+            lv = c.get("level", 1)
+            if not _card_ok(c.get("card")) or not isinstance(c.get("item"), str) or not c["item"].startswith(
+                    "p_card_custom-") or not isinstance(lv, int) or isinstance(lv, bool) or not 1 <= lv <= 9:
+                e.append(f"interval.customize: {json.dumps(c, ensure_ascii=False)[:80]} 要有卡、定制项（p_card_custom-…）和 1–9 的等级")
+        elif not _card_ok(c):
             e.append(f"interval.customize: {c} 不是卡（写 p_card-…）")
+    if iv.get("customize_mode", "off") not in CUSTOMIZE_MODES:
+        e.append(f"interval.customize_mode: {' / '.join(CUSTOMIZE_MODES)}")
     if not isinstance(iv.get("allow_support", False), bool):
         e.append("interval.allow_support: 写 true / false")
+    ss = iv.get("safe_stamina", 0)
+    if not isinstance(ss, int) or isinstance(ss, bool) or not 0 <= ss <= SAFE_STAMINA_MAX:
+        e.append(f"interval.safe_stamina: 0（不管）–{SAFE_STAMINA_MAX}，不要超过最大体力")
+    if iv.get("order", "today") not in INTERVAL_ORDER:
+        e.append(f"interval.order: {' / '.join(INTERVAL_ORDER)}")
+    pace = full.get("pacing", {})
+    if not isinstance(pace, dict) or set(pace) - set(PACING_MAX) or any(
+            not isinstance(pace.get(k, 0), int) or isinstance(pace.get(k, 0), bool) or not 0 <= pace.get(k, 0) <= hi
+            for k, hi in PACING_MAX.items()):
+        e.append("pacing: {step_ms: 0–10000, run_ms: 0–600000}（毫秒）")
     if (full.get("reroll") or {}).get("mode") not in REROLL_MODES:
         e.append(f"reroll.mode 应为 {'/'.join(REROLL_MODES)}")
     ex = full.get("exam") or {}
@@ -834,6 +930,13 @@ def board_on(full):
     return zemi_on(full) or any(ex["retry"]["lines"].values()) or bool(ex["skip"])
 
 
+def pacing(full):
+    """the plan's pacing {step_ms, run_ms} -- MAA's least time between two taps and after a produce ends (0 / 0 without
+    one)."""
+    p = (full or {}).get("pacing") or {}
+    return {k: int(p.get(k, 0) or 0) for k in PACING_MAX}
+
+
 def exam_timeline(full, stage):
     """The timeline for one audition (hif.sel1 .. hif.main2): the stage's own, else the plan's, else None."""
     ex = full.get("exam") or {}
@@ -847,7 +950,7 @@ def summary(doc):
     auto = [KINDS[k].split("（")[0] for k in KINDS if st.get(k) == "auto" and k not in ("story",)]
     first = [KINDS[k].split("（")[0] for k in KINDS if st.get(k) == "first"]
     sure = [KINDS[k].split("（")[0] for k in KINDS if st.get(k) == "sure"]
-    stop = [KINDS[k].split("（")[0] for k in KINDS if st.get(k) == "stop" and k not in ("route",)]
+    stop = [KINDS[k].split("（")[0] for k in KINDS if st.get(k) == "stop" and k not in ("route", "activity_event")]
     parts = [_goal_text(full), ROUTE_MODES[full["route"]["mode"]]]
     if full["cards"].get("target"):
         parts.append(f"目标卡组 {sum(n for _, n in full['cards']['target'])} 张")
@@ -888,7 +991,15 @@ def summary(doc):
         parts.append(f"没饮料可买时最多刷新 {sh['refresh']} 次")
     if sh["delete"] in GAINED_DELETES:
         what = {"gained": "本战获得的卡", "gained_normal": "本战获得的常规卡", "gained_support": "本战支援卡发的卡"}
-        parts.append(f"咨询删{what[sh['delete']]}" + ("（先刷新）" if sh["refresh_for_delete"] else ""))
+        parts.append(f"咨询删{what[_delete_base(sh['delete'])]}" + ("（先刷新）" if sh["refresh_for_delete"] else "")
+                     + ("（删完刷新再看）" if sh["delete"].endswith("_refresh") else ""))
+    ch = [f"{CHOICES[k][0].split('（')[0]}{CHOICES[k][1][v]}" for k, v in choices(full).items() if v != "default"]
+    if ch:
+        parts.append("选项指定：" + "、".join(ch))
+    ib = full["cards"].get("itabag") or {}
+    if any(ib.values()):
+        verb = {"delete": "删", "change": "变", "duplicate": "复制", "upgrade": "强化"}
+        parts.append("兔包指定：" + "、".join(f"{verb[a]} {len(v)} 张" for a, v in ib.items() if v))
     ct = {"first_school": "变掉本战第一次授课换来的卡", "advice": "按推荐", "gained": "变掉本战获得的卡",
           "named": "变掉指定的卡"}
     c1, c2 = full["cards"]["change_target"], full["cards"].get("change_target_2", "same")
@@ -1193,6 +1304,8 @@ def decide(full, d):
     if d.get("kind") in ("shop", "interval") and d.get("services") and (_guards(full) or _v_decides(d)):
         res = _services(full, d, res)
     res = _plan_services(full, d, res)
+    if d.get("kind") == "shop" and str(full["shop"]["delete"]).endswith("_refresh"):
+        res = _delete_refresh(full, d, res)
     if d.get("kind") == "drink_pick" and res.get("mode") == "auto":
         keep = drink_keep(d, res.get("option"))
         if keep is not None:
@@ -1209,6 +1322,8 @@ def _decide(full, d):
     crit = full["route"]["criteria"]
     stop = lambda why: {"mode": "stop", "option": None, "why": why}          # noqa: E731
     auto = lambda oid, why: {"mode": "auto", "option": oid, "why": why}      # noqa: E731
+    if kind == "deck_target":
+        return _choice_answer(full, d, opts, stop, auto, "老师周：" if zemi_on(full) else "")
     if kind not in KINDS:
         return stop(f"不认识的决策：{kind}")
     answer = _plan_rules(full, d, opts, ids, stop, auto)
@@ -1224,6 +1339,7 @@ def _decide(full, d):
         rm = full["route"]["mode"]
         if rm == "stop_each":
             return stop("路线：每步都停")
+        auto = _next_first(opts, auto)
         if d.get("triangle") and crit == "avoid":
             n = lambda o: o.get("triangles", 1 if o.get("triangle") else 0)        # noqa: E731
             rate = lambda o: o["rating_clear"] if o.get("rating_clear") is not None else o["rating"]   # noqa: E731
@@ -1463,6 +1579,29 @@ def _attr_pref(full, opts, lead, avoided=lambda oid: False):
     return pick, f"按日程卡走{what}，属性按方案：{ATTR_PREFS[want]}（日程卡推荐的是 {attr.capitalize()}）"
 
 
+def _next_first(opts, auto):
+    """``auto`` for a 日程 step, held to the options whose best route reaches the nearest audition with every parameter at
+    its 審査基準 (each option's "next", hif_route: 2 with the planning margin, 1 at the line, 0 under it) -- an answer
+    below the best level any option reaches takes the best-rated option at that level instead.
+    """
+    levels = {o["id"]: int(o["next"]) for o in opts if o.get("next") is not None}
+    top = max(levels.values(), default=None)
+    if top is None or top == 0:
+        return auto
+
+    def held(oid, why):
+        if levels.get(oid, top) >= top:
+            return auto(oid, why)
+        ok = sorted((o for o in opts if levels.get(o["id"]) == top and o.get("rating") is not None),
+                    key=lambda o: -o["rating"])
+        if not ok:
+            return auto(oid, why)
+        pick = ok[0]["id"]
+        return auto(pick, "最近一场审查要三项都到审查基准：不走「%s」，改走「%s」" % (
+            ROUTE_CHOICES.get(oid, oid), ROUTE_CHOICES.get(pick, pick)))
+    return held
+
+
 def _is_drink(o):
     return bool(o.get("drink")) or str(o.get("card") or "").startswith("pdrink")
 
@@ -1490,6 +1629,14 @@ def _plan_rules(full, d, opts, ids, stop, auto):
         return auto(hit, "老师周路线" if z else "开局锁定 / 指定的这一步")
     if not opts:
         return None
+    if kind == "card_pick" and d.get("present") and full["cards"].get("present_cards"):
+        hit = _named_hit(full["cards"]["present_cards"], opts)
+        if hit is not None:
+            return auto(hit["id"], f"{tag}差し入れ：报价里有指定要拿的 {hit.get('label') or _card_of(hit)}")
+    if kind in ("card_pick", "drink_pick"):
+        hit = _choice_answer(full, d, opts, stop, auto, tag)
+        if hit is not None:
+            return hit
     if full["stops"].get(kind) == "first" and kind in FIRST_KINDS and not (
             kind == "card_change" and full["cards"]["change_target"] == "advice"):
         what = {"card_pick": "拿第一张", "card_change": "换来第一张", "drink_pick": "拿第一瓶", "drink_discard": "丢第一瓶"}
@@ -1502,12 +1649,153 @@ def _plan_rules(full, d, opts, ids, stop, auto):
         hit = _gained_delete(d, full["shop"]["delete"])
         if hit is not None:
             what = {"gained": "本战中获得的卡", "gained_normal": "本战中获得的常规卡", "gained_support": "支援卡发的卡"}
-            return auto(hit[0], f"{tag}删{what[full['shop']['delete']]}")
+            return auto(hit[0], f"{tag}删{what[_delete_base(full['shop']['delete'])]}")
+    if kind == "interval" and full["interval"].get("order", "today") == "spend" and d.get("produce") == "produce-008":
+        return _spend_interval(full, d, opts, stop, auto, tag)
+    if kind == "interval" and d.get("produce") == "produce-008":
+        hit = _interval_customize(full, d, auto, tag)
+        if hit is not None:
+            return hit
     if kind in ("shop", "interval") and _drinks_only(full, kind):
         return _drinks_shop(full, d, opts, stop, auto, tag)
     if kind == "interval" and z and not full["interval"]["customize"] and d.get("leave_id") is not None:
         return auto(d["leave_id"], "老师周：幕间你没加要做的，不做")
     return None
+
+
+def _named_hit(wanted, opts):
+    """the first option whose card the list WANTED names (in the list's order, "p_card-…" any upgrade, "p_card-…+1" that
+    one), or None."""
+    for want in wanted:
+        for o in opts:
+            card = _card_of(o)
+            if card and (card == want or ("+" not in want and card.split("+")[0] == want)):
+                return o
+    return None
+
+
+def _spend_interval(full, d, opts, stop, auto, tag=""):
+    """the 幕間 in this order -- stamina (the "stamina +N" option) while d["stamina"] is under interval.safe_stamina
+    (capped at d["max_stamina"]); a free drink slot filled (the best-rated affordable drink, else the first); then the
+    チェンジ the named list gives up next (cards.change_cards), upgrades and cards (the best-rated affordable one, else
+    the first); then a refresh (at most SPEND_REFRESHES a visit); then leave -- the order of the /offline 老师周 tab (the
+    headless client zemi.py)."""
+    p = d.get("p_points")
+    if p is not None:
+        p -= int(full["shop"].get("reserve_p") or 0)
+    ok = [o for o in opts if p is None or o.get("price") is None or o["price"] <= p]
+    best = lambda xs: max(xs, key=lambda o: (o.get("rating") is not None, o.get("rating") or 0, -opts.index(o)))   # noqa: E731
+    safe = int(full["interval"].get("safe_stamina") or 0)
+    if d.get("max_stamina") is not None:
+        safe = min(safe, int(d["max_stamina"]))
+    st = d.get("stamina")
+    stamina = [o for o in ok if str(o.get("label") or "").startswith("stamina")]
+    if safe and st is not None and st < safe and stamina:
+        unit = d.get("stamina_unit") or {}
+        gain, price = int(unit.get("gain") or 0), int(unit.get("price") or 0)
+        units = -(-(safe - st) // gain) if gain > 0 and price > 0 else 0
+        if units and p is not None:
+            units = min(units, p // price)
+        if units > 0:
+            res = auto(stamina[0]["id"], f"{tag}幕间：体力 {st} 低于血线 {safe}，补 {units} 次（+{units * gain}，"
+                                         f"{units * price} P）")
+            res["stamina_gain"] = units * gain
+            return res
+        return auto(stamina[0]["id"], f"{tag}幕间：体力 {st} 低于血线 {safe}，先补体力")
+    hit = _interval_customize(full, d, auto, tag)
+    if hit is not None:
+        return hit
+    if len(d.get("drinks_held") or ()) < DRINK_SLOTS:
+        drinks = [o for o in ok if _is_drink(o)]
+        if drinks:
+            o = best(drinks)
+            return auto(o["id"], f"{tag}幕间：饮料有空位，买 {o.get('label') or o['id']}")
+    want = _nth_change_card(full, d) if _change_target(full, int(d.get("change_count", d.get("school_changes")) or 0)) \
+        == "named" else None
+    for o in ok:
+        if want and _service_action(d, o) == "change" and any(_key_is(k, want) for k in d["services"][o["id"]]["cards"]):
+            return auto(o["id"], f"{tag}幕间：按指定换掉 {want}")
+    buys = [o for o in ok if not _is_drink(o) and (str(o.get("label") or "").startswith(("buy ", "upgrade "))
+                                                    or _service_action(d, o) == "upgrade")]
+    if buys:
+        o = best(buys)
+        return auto(o["id"], f"{tag}幕间：还有钱，{o.get('label') or o['id']}")
+    used = int(d.get("rerolls") or 0)
+    if used < SPEND_REFRESHES and (p is None or p >= REFRESH_COST):
+        return auto("refresh", f"{tag}幕间：还有钱，刷新（第 {used + 1} 次）")
+    leave = d.get("leave_id")
+    return auto(leave, f"{tag}幕间：钱花不动了，离开") if leave is not None else stop(f"{tag}幕间：没有离开的选项")
+
+
+def _service_action(d, o):
+    return ((d.get("services") or {}).get(o.get("id")) or {}).get("action")
+
+
+def customize_targets(full, cz):
+    """[{key, n, item, level}] still to do, in the plan's order, each on the first deck card (by number) of its card that
+    is below the level.
+    """
+    mode = full["interval"].get("customize_mode", "off")
+    deck = sorted(cz.get("deck") or (), key=lambda c: c["n"])
+    if mode == "memory":
+        start = cz.get("start")
+        if start is None:
+            start = {}
+            for c in deck:
+                for item, lv in (c.get("cz") or {}).items():
+                    row = start.setdefault(c["key"].split("+")[0], {})
+                    row[item] = max(row.get(item, 0), int(lv))
+        wants = [(cid, item, int(lv)) for cid, rows in sorted(start.items()) for item, lv in sorted(rows.items())]
+    elif mode == "pick":
+        wants = [(w["card"], w["item"], int(w.get("level", 1))) if isinstance(w, dict) else (w, None, None)
+                 for w in full["interval"].get("customize") or ()]
+    else:
+        return []
+    out = []
+    for cid, item, level in wants:
+        for c in deck:
+            if not _key_is(c["key"], cid):
+                continue
+            have = c.get("cz") or {}
+            if item is None:
+                if c.get("choices"):
+                    out.append({"key": c["key"], "n": c["n"], "item": c["choices"][0][0], "level": c["choices"][0][1]})
+                    break
+                continue
+            if int(have.get(item, 0)) < level:
+                out.append({"key": c["key"], "n": c["n"], "item": item, "level": level})
+                break
+    return out
+
+
+def _interval_customize(full, d, auto, tag=""):
+    """the 幕間's 定制 (slot 10) for the first customize target (customize_targets), or None -- no slot, no target, or a
+    first target this visit cannot do (the P points, the visit's CUSTOMIZE_VISIT cards, or the card can take no more
+    of that item): then nothing else is customized instead (zemi.py).
+    """
+    cz = d.get("customize") or {}
+    if full["interval"].get("customize_mode", "off") == "off" or cz.get("option") is None:
+        return None
+    targets = customize_targets(full, cz)
+    if not targets:
+        return None
+    t = targets[0]
+    card = next(c for c in cz["deck"] if c["n"] == t["n"])
+    choice = next((ch for ch in card.get("choices") or () if ch[0] == t["item"]), None)
+    done = list(cz.get("done") or ())
+    p = d.get("p_points")
+    if p is not None:
+        p -= int(full["shop"].get("reserve_p") or 0)
+    if choice is None or (p is not None and choice[2] > p) or (
+            len(done) >= int(cz.get("limit") or CUSTOMIZE_VISIT) and t["n"] not in done):
+        return None
+    items = list(card.get("items") or ())
+    res = auto(cz["option"], f"{tag}幕间：定制 {t['key']} 的 {t['item'].split('-g_effect-')[-1]} 到 Lv{choice[1]}"
+                             f"（{choice[2]} P）")
+    res.update(option_service="customize", customize=t["key"], customize_item=t["item"], customize_level=choice[1],
+               customize_price=choice[2], customize_index=items.index(t["item"]) if t["item"] in items else None,
+               customize_items=len(items))
+    return res
 
 
 DRINK_SLOTS = 4
@@ -1592,7 +1880,9 @@ def _gained(d, which="gained"):
     leaves out the ones a support card gave (``honsen_support``), gained_support keeps only those."""
     deck = set(d.get("deck") or ())
     support = set(d.get("honsen_support") or ())
-    gained = [k for k in d.get("honsen_gained") or () if k in deck]
+    order = list(dict.fromkeys(list(d.get("changed_gained") or ()) + list(d.get("honsen_gained") or ())))
+    gained = [k for k in order if k in deck]
+    which = _delete_base(which)
     if which == "gained_normal":
         return [k for k in gained if k not in support]
     if which == "gained_support":
@@ -1609,6 +1899,78 @@ def _gained_delete(d, which="gained"):
     return None
 
 
+def _delete_base(which):
+    """shop.delete's gained kind without its 「删完刷新再看」 suffix."""
+    return which[:-len("_refresh")] if isinstance(which, str) and which.endswith("_refresh") else which
+
+
+def _delete_refresh(full, d, res):
+    """The P points (less shop.reserve_p) must cover d["delete_price"], the delete's next price, when the station sends
+    it."""
+    if res.get("mode") != "auto" or d.get("leave_id") is None or res.get("option") != d["leave_id"]:
+        return res
+    if not d.get("delete_used") or int(d.get("rerolls") or 0) >= 1:
+        return res
+    left = _gained(d, full["shop"]["delete"])
+    if not left:
+        return res
+    p, price = d.get("p_points"), d.get("delete_price")
+    if p is not None and price is not None and p - int(full["shop"].get("reserve_p") or 0) < price:
+        return dict(res, why=(res.get("why") or "") + f"；还有本战获得的卡，但 P 点数不够再删一次（{price}），不刷新")
+    tag = "老师周：" if zemi_on(full) else ""
+    return {"mode": "auto", "option": "refresh",
+            "why": f"{tag}删完刷新再看：还有 {len(left)} 张本战获得的卡，刷新后再删"}
+
+
+def _choice_answer(full, d, opts, stop, auto, tag=""):
+    """"default" (absent) is None, the rest of the plan."""
+    kind = d.get("kind")
+    if kind == "deck_target":
+        act = d.get("action")
+        if not d.get("itabag"):
+            return stop("道具要选牌组里的卡：你来选")
+        want = list(((full["cards"].get("itabag") or {}).get(act)) or ())
+        hit = _named_hit(want, opts) if want else None
+        label = {"delete": "删", "duplicate": "复制", "upgrade": "强化"}.get(act, act)
+        if hit is not None:
+            return auto(hit["id"], f"{tag}兔包{label}：按指定的卡")
+        return stop(f"兔包{label}：{'指定的卡都不在牌组里' if want else '没指定，你来选'}")
+    which = "present" if d.get("present") else ("card" if kind == "card_pick" else "drink")
+    v = choice(full, which)
+    if v == "default":
+        return None
+    label = CHOICES[which][0].split("（")[0]
+    if v == "stop":
+        return stop(f"{label}：选项指定停下，你来选")
+    n = int(v)
+    placed = sorted((o for o in opts if isinstance(o.get("id"), int)), key=lambda o: o["id"])
+    if len(placed) < n:
+        return stop(f"{label}：指定第 {n} 个，这次只有 {len(placed)} 个")
+    return auto(placed[n - 1]["id"], f"{tag}{label}：选项指定第 {n} 个")
+
+
+def choice(full, which):
+    """the plan's choice for WHICH (CHOICES), "default" when absent."""
+    v = (full.get("choices") or {}).get(which, "default")
+    return v if v in CHOICES[which][1] else "default"
+
+
+def choices(full):
+    """every choice (what the board carries to MAA: event / item are MAA's own)."""
+    return {k: choice(full, k) for k in CHOICES}
+
+
+def itabag_give_up(full, d):
+    """the card the 兔包's 花 change gives up (cards.itabag.change, the first listed card the deck holds), or None."""
+    want = list(((full["cards"].get("itabag") or {}).get("change")) or ())
+    pool = set(d.get("deck") or ()) | set(d.get("removable") or ())
+    for w in want:
+        for k in sorted(pool):
+            if _key_is(k, w):
+                return k
+    return None
+
+
 def _plan_services(full, d, res):
     """The card a change gives up under cards.change_target, and the 本戦 card a 相談 deletes under shop.delete."""
     if zemi_on(full) and d.get("produce") == "produce-007":
@@ -1622,8 +1984,9 @@ def _plan_services(full, d, res):
         if target == "gained":
             hit = [k for k in _gained(d) if k in pool and not protection(full, k, "change", d.get("deck"))]
         else:
-            hit = [k for want in full["cards"].get("change_cards") or ()
-                   for k in sorted(pool) if k == want or ("+" not in want and k.split("+")[0] == want)]
+            want = _nth_change_card(full, d)
+            hit = [k for k in sorted(pool) if want and _key_is(k, want)] or [
+                k for w in full["cards"].get("change_cards") or () for k in sorted(pool) if _key_is(k, w)]
         if hit:
             res["give_up"] = hit[0]
     if d.get("kind") == "card_change" and target == "first_school":
@@ -1639,12 +2002,45 @@ def _plan_services(full, d, res):
     if d.get("kind") == "card_change" and target != "plan" and res.get("give_up") is None \
             and (d.get("removable") or d.get("deck")):
         res["give_up"] = give_up(full, d)
+    if d.get("kind") == "interval" and res.get("mode") == "auto" and _service_action(d, {"id": res.get("option")}) == "change":
+        if _change_target(full, int(d.get("change_count", d.get("school_changes")) or 0)) == "named":
+            want = _nth_change_card(full, d)
+            cards = d["services"][res["option"]].get("cards") or ()
+            hit = [k for k in cards if want and _key_is(k, want)] or [
+                k for w in full["cards"].get("change_cards") or () for k in cards if _key_is(k, w)]
+            if hit:
+                res["give_up"] = hit[0]
+    if d.get("kind") == "card_change" and d.get("itabag"):
+        hit = itabag_give_up(full, d)
+        if hit is not None:
+            res["give_up"] = hit
+            res["why"] = (res.get("why") or "") + "；兔包变卡：变掉指定的卡"
     if d.get("kind") == "shop" and full["shop"]["delete"] in GAINED_DELETES and res.get("mode") == "auto":
         hit = _gained_delete(d, full["shop"]["delete"])
         if hit is not None and res.get("option") == hit[0]:
             res["delete"] = hit[1]
             res["refresh_for_delete"] = bool(full["shop"]["refresh_for_delete"])
     return res
+
+
+def _change_target(full, n):
+    """The target of the produce's change number N (0 = its first): change_target, from the 2nd on change_target_2
+    unless "same"."""
+    c = full["cards"]
+    return c["change_target_2"] if n >= 1 and c.get("change_target_2", "same") != "same" else c["change_target"]
+
+
+def _key_is(key, want):
+    """A card key "<id>+<up>" against a list entry: the key itself, or a card id (any upgrade)."""
+    return key == want or ("+" not in want and key.split("+")[0] == want)
+
+
+def _nth_change_card(full, d):
+    """the card cards.change_cards names for this change: the list's entry at the produce's change count
+    (d["change_count"]: 授業 and 幕間 changes made so far, hif_advice.zemi_changed, else the 授業 count), or None."""
+    lst = full["cards"].get("change_cards") or []
+    n = int(d.get("change_count", d.get("school_changes")) or 0)
+    return lst[n] if 0 <= n < len(lst) else None
 
 
 _PAIR = re.compile(r"^change (p_card-[^+ ]+)\+(\d) -> ")
@@ -1751,6 +2147,12 @@ def editor_meta():
             "change_targets_2": CHANGE_TARGETS_2, "memory_card": MEMORY_CARD,
             "attr_prefs": ATTR_PREFS,
             "exam_drinks": EXAM_DRINKS, "retry_stages": list(RETRY_STAGES),
+            "interval_order": INTERVAL_ORDER,
+            "customize_modes": CUSTOMIZE_MODES,
+            "choices": {k: {"label": v[0], "options": [[o, t] for o, t in v[1].items()]} for k, v in CHOICES.items()},
+            "itabag_actions": ITABAG_ACTIONS,
+            "limits": {"safe_stamina": SAFE_STAMINA_MAX, "pacing": dict(PACING_MAX),
+                       "customize_picks": CUSTOMIZE_PICKS_MAX},
             "zemi": {"steps": PLAN_STEPS["008"], "layout": [list(x) for x in HIF_LAYOUT.get("produce-008", ())]}}
 
 

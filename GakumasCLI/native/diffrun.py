@@ -8,22 +8,7 @@ from __future__ import annotations
 import ctypes as C
 
 
-MIN_EXAM_RULES = 77
-
-
-# cards a round holding which stays on the Python core: none.
-PYTHON_ONLY_CARDS = {}
-
-
-def python_only_cards(session):
-    """What of this round no native core runs yet (None: nothing)."""
-    deck = session.deck
-    for pile in (deck.deck, deck.hand, deck.grave, deck.hold, deck.lost):
-        for card in pile:
-            why = PYTHON_ONLY_CARDS.get(card.get("produce_card_id"))
-            if why:
-                return why
-    return None
+MIN_EXAM_RULES = 91
 
 
 class Native:
@@ -73,9 +58,6 @@ class Native:
     def load_round(self, session):
         if self.exam_rules_version < MIN_EXAM_RULES:
             raise RuntimeError(f"原生核心的规则版本 {self.exam_rules_version} 低于 {MIN_EXAM_RULES}，请更新 DLL")
-        why = python_only_cards(session)
-        if why:
-            raise RuntimeError(f"原生核心尚未包含{why}")
         if self.source_master is not session.master:
             self.load_master(session.master, self.strings)
         self.rd, self._mask = self.MC.compile_round(session, self.index, len(self.strings))

@@ -89,6 +89,7 @@ def _scalars(view, obs):
     moved = turn is not None and int(turn) != int(view.g.s_turn)
     if moved:
         view.g.s_turn = st.turn = view.g.d_current_turn = int(turn)
+        st.turn_consumed_stamina = 0
     turn = int(st.turn)
     if (moved or obs.get("turn_parameter_types") is not None) and \
             view.g.d_has_turn_parameter_types and 0 < turn <= view.g.d_n_turn_parameter_types:

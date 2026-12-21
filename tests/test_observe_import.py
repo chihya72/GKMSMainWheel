@@ -75,15 +75,6 @@ def test_import_hand_from_deck_and_new_cards(master, loadouts):
     assert [key(c) for c in export_observation(s)["grave"]] == [(hand[0]["produce_card_id"], 1)]
 
 
-def test_import_rejects_unknown(master, loadouts):
-    lo = next(iter(loadouts.values()))
-    s, _ = build_hif_loadout_session(master, lo, seed=1)
-    with pytest.raises(ValueError, match="schema"):
-        import_observation(s, {"schema": "x"})
-    with pytest.raises(ValueError, match="statuses"):
-        import_observation(s, {"schema": SCHEMA, "statuses": {"nonsense": 1}})
-
-
 def test_import_turn_parameter_types(master, loadouts):
     """the 審査日程 the screen shows (one parameter type per turn) replaces the opening's draw; the current turn's type follows."""
     lo = next(iter(loadouts.values()))

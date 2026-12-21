@@ -122,17 +122,18 @@ struct Snap {
     int64_t fpp, fpp_sum, stance_cc, conc_cc, pres_cc, fp_cc;
     int64_t lesson_buff, parameter_buff; int32_t pbmpt; int64_t review, aggressive, block, stamina;
     int64_t pbm_turns;
+    int64_t tcs;
     int32_t n_sc; int32_t sc_id[4]; int64_t sc_n[4];
 };
 
 typedef EffectRow Eff;
 
-struct ResolveKey { int row, has, n; int ids[4], counts[4]; int card, upg; };
+struct ResolveKey { int row, has, n; int ids[GKMS_MAX_CUSTOMIZES], counts[GKMS_MAX_CUSTOMIZES]; int card, upg; };
 // what the binding reads back from a step that Python's ExamSession keeps on itself -- its play log (exam_session.py
 // log), the turn-start read (turn_start_reads) and the select stand-in's picks (deck.select_choices).
 #define GK_BIND_EVENTS 64
 #define GK_BIND_SELECTS 8
-#define GK_BIND_CANDS 80
+#define GK_BIND_CANDS GKMS_MAX_CARDS
 struct BindEvent { int32_t kind, ref, upgrade, stance; int64_t turn, score, stamina, block, fpp; };
 // one source of a split's score adds (BindLog.ss)
 #define GK_SPLIT_SOURCES 32
@@ -143,10 +144,10 @@ struct BindSelect {
 };
 // The binding sets a buffer on the followed session only.
 struct BindTrace { int32_t turn, effect, type, kind, source, indirect; int64_t v1; };
-#define GK_OPEN_STATUSES 32
+#define GK_OPEN_STATUSES 64
 struct OpenStatus { int32_t type, sid; int64_t a0; };
 struct OpenDesc {
-    int32_t n_status, pad; OpenStatus status[GK_OPEN_STATUSES];
+    int32_t n_status; uint64_t once_per_turn; OpenStatus status[GK_OPEN_STATUSES];
     int32_t has_param_values, n_values; int64_t value_type[3], value_value[3];
     int64_t audition_limit_turn, npc_advances, prefix_advances;
     int32_t initial_mode, n_initial; int32_t initial[16];
@@ -162,11 +163,16 @@ struct BindLog {
     int32_t ss_n, ss_pad; int64_t ss_rest; BindSource ss[GK_SPLIT_SOURCES];
 };
 
+// card-generation effects can take a single exam beyond 64 distinct instances.
+struct SlotMask { uint64_t word[GKMS_MAX_CARDS / 64]; };
+GK_FN int has_slot(const SlotMask &mask, int slot) { return (mask.word[slot >> 6] >> (slot & 63)) & 1; }
+GK_FN void mark_slot(SlotMask &mask, int slot) { mask.word[slot >> 6] |= uint64_t(1) << (slot & 63); }
+
 struct Core {
     GkmsState g;
     uint64_t phase_candidates[64];
     int32_t tes_row[GKMS_MAX_TES];
-    uint64_t resolved_valid;
+    SlotMask resolved_valid;
     ResolveKey resolved_keys[GKMS_MAX_CARDS];
     const uint64_t *phase_masks;
     int16_t grow_reg_at[GKMS_MAX_CARDS];
@@ -199,8 +205,9 @@ struct Core {
     int32_t pa_sids[16];
     int32_t pa_scanned, pa_hold;
     int32_t sy_playing_top;
-    uint64_t sy_removed;
-    uint64_t lost_by_enchant;
+    SlotMask sy_removed;
+    SlotMask lost_by_enchant;
+    SlotMask lost_told;
     BindLog *blog;
     const OpenDesc *open;
     int64_t greedy_choices;
@@ -211,9 +218,12 @@ struct Core {
     int32_t forecast_serial;
     int32_t tes_serial[GKMS_MAX_TES];
     int32_t timer_serial[GKMS_MAX_SMALL][GKMS_MAX_TIMER_IDS];
+    int32_t end_timer_serial[GKMS_MAX_SMALL][GKMS_MAX_TIMER_IDS];
     int8_t tes_has_card[GKMS_MAX_TES];
     int8_t timer_has_card[GKMS_MAX_SMALL][GKMS_MAX_TIMER_IDS];
+    int8_t end_timer_has_card[GKMS_MAX_SMALL][GKMS_MAX_TIMER_IDS];
     int8_t firing_timer_has_card;
+    int32_t force_turn_end;
 };
 
 GK_FN int8_t forecast_trigger_card(const Core *c) {
@@ -283,6 +293,7 @@ GK_FN void core_span(CoreSpan *t, int *k, const void *base, const void *from, co
 }
 // the unused tails of ``s`` in ascending order (offsets from s); returns their count.
 #define CORE_MAX_SPANS (2 * GKMS_MAX_CARDS + 40)
+template<bool merge_empty_layers = false>
 GK_FN int core_tails(const Core *s, CoreSpan *t, int hash) {
     const GkmsState *g = &s->g;
     const ExamStateP *S = &g->st;
@@ -316,6 +327,10 @@ GK_FN int core_tails(const Core *s, CoreSpan *t, int hash) {
         &S->enthusiastic_kept};
     for (int i = 0; i < 14; i++) {
         int n = core_clamp(L[i]->n, GKMS_MAX_LAYERS);
+        if (merge_empty_layers && n == 0) {
+            core_span(t, &k, s, L[i]->len, L[i]->v + GKMS_MAX_LAYERS);
+            continue;
+        }
         if (hash) core_span(t, &k, s, &L[i]->len[n], &L[i]->len[GKMS_MAX_LAYERS]);
         core_span(t, &k, s, &L[i]->v[n], &L[i]->v[GKMS_MAX_LAYERS]);
     }
@@ -585,7 +600,7 @@ GK_OUTLINE void refresh_resolve(Core *c, int slot, const CardRow *row, int rid) 
         if (cd->has_customizes) for(int j=0;j<cd->n_customizes;j++) {
             key->ids[j]=cd->customize_id[j];key->counts[j]=cd->customize_count[j];
         }
-        c->resolved_valid |= uint64_t(1) << slot;
+        mark_slot(c->resolved_valid, slot);
     }
 }
 // deck.py SegmentDeck.refresh_card refresh_card's cache test without its writes -- is the slot's resolve the one of
@@ -593,7 +608,7 @@ GK_OUTLINE void refresh_resolve(Core *c, int slot, const CardRow *row, int rid) 
 GK_FN int resolve_is_current(const Core *c, int slot) {
     const Card *cd = &c->g.cards[slot];
     const ResolveKey *key = &c->resolved_keys[slot];
-    if (!((c->resolved_valid >> slot) & 1)) return 0;
+    if (!(has_slot(c->resolved_valid, slot))) return 0;
     const int32_t upg = cd->base_upgrade_count + cd->temporary_upgrade_count + cd->n_support_upgrade_ids;
     if (key->card != cd->produce_card_id || key->upg != upg || key->has != cd->has_customizes) return 0;
     if (cd->has_customizes) {
@@ -607,7 +622,7 @@ GK_FN Resolved *refresh_card(Core *c, int slot) {
     Card *cd = &c->g.cards[slot];
     cd->current_upgrade_count = cd->base_upgrade_count + cd->temporary_upgrade_count + cd->n_support_upgrade_ids;
     ResolveKey *key = &c->resolved_keys[slot];
-    int hit = (c->resolved_valid >> slot) & 1;
+    int hit = has_slot(c->resolved_valid, slot);
     if (hit && (key->card != cd->produce_card_id || key->upg != cd->current_upgrade_count
                 || key->has != cd->has_customizes)) hit = 0;
     if (hit && cd->has_customizes) {
@@ -628,6 +643,7 @@ GK_FN Resolved *refresh_card(Core *c, int slot) {
         refresh_resolve(c, slot, row, (int)(row - c->M->cards));
     }
     Resolved *r = &c->res[slot];
+    if (!c->unsup && c->M->cards[r->row].end_turn_lost) cd->is_end_turn_lost = 1;
     cd->play_move_position_type = r->move_pos;
     if (r->status_enchant >= 0) { cd->has_card_status_enchant = 1; cd->card_status_enchant = r->status_enchant; }
     cd->play_trigger_id = r->play_trigger;

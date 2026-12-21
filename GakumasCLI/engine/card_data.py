@@ -38,6 +38,17 @@ _GROW_TO_STATUS_COST = {
 }
 
 
+def customizes_in_order(cards, card_id, customizes):
+    """A card's customizes in the order the client applies them: the card's own ones as its master rows list them
+    (``produceCardCustomizeIds``), then the others (TOPS 商店 / 突破奖励) as they were taken.
+    """
+    if not customizes or len(customizes) < 2:
+        return list(customizes or ())
+    own = {x: i for upgrade in range(4)
+           for i, x in enumerate((cards.get((card_id, upgrade)) or {}).get("produceCardCustomizeIds") or ())}
+    return sorted(customizes, key=lambda c: own.get(c.get("id"), len(own)))
+
+
 def resolve_card_customizes(card, resolved_card, card_customizes, grow_effects):
     resolved = dict(resolved_card)
     resolved["playEffects"] = list(resolved.get("playEffects", ()))

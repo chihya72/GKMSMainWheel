@@ -107,13 +107,32 @@ def _fallback_keys(node, action, key, phase):
             ('cf', _card_feature(node, card), phase), ('cf0', _card_feature(node, card)))
 
 
-def _better(a, b):
+def lesson_key(session):
+    """What lines of one score of a lesson are ranked by at their end, the greater first: the stamina kept -- a 初
+    lesson's early clear recovers 体力 for every turn left (ExamState.end_turn), so this also prefers early clears --
+    and, in a TOPS lesson, then the turns left.
+    """
+    stamina = int(session.state.stamina)
+    if not str(session.config.segment_type).startswith('Lesson TOPS'):
+        return (stamina,)
+    left = int(session.config.limit_turn) + int(getattr(session.state, 'extra_turns', 0) or 0) - int(session.turn)
+    return stamina, min(63, max(0, left))
+
+
+def sooner_run(session, seed):
+    """whether the search run of SEED leads by the turns left as well."""
+    return bool(int(seed) & 1) and str(session.config.segment_type).startswith('Lesson TOPS')
+
+
+def _better(a, b, sooner=True):
     if b is None or a.value != b.value:
         return b is None or a.value > b.value
     if str(a.session.config.segment_type).startswith('Lesson'):
-        sa, sb = int(a.session.state.stamina), int(b.session.state.stamina)
-        if sa != sb:
-            return sa > sb
+        ka, kb = lesson_key(a.session), lesson_key(b.session)
+        if not sooner:
+            ka, kb = ka[:1], kb[:1]
+        if ka != kb:
+            return ka > kb
     return a.path < b.path
 
 
@@ -211,6 +230,7 @@ def policy_search(session, *, deadline=5, seed=182, variant='gnrpa',
                  prior_sources=list(prior.sources) if prior is not None else [])
     best = None
     curve = []
+    sooner = sooner_run(session, seed)
 
     def stopped():
         return ((cancel is not None and cancel.is_set())
@@ -219,7 +239,7 @@ def policy_search(session, *, deadline=5, seed=182, variant='gnrpa',
 
     def commit(result):
         nonlocal best
-        if _better(result, best):
+        if _better(result, best, sooner):
             best = result
             stats['incumbent_updates'] += 1
             curve.append(dict(score=best.score, seconds=time.perf_counter()-started,
@@ -294,7 +314,7 @@ def policy_search(session, *, deadline=5, seed=182, variant='gnrpa',
                     candidate = nested(0, policy)
                     if candidate is None:
                         break
-                    if _better(candidate, result):
+                    if _better(candidate, result, sooner):
                         result = candidate
             else:
                 result = nested(level-1, policy)
@@ -304,7 +324,7 @@ def policy_search(session, *, deadline=5, seed=182, variant='gnrpa',
                 repeats += 1
             else:
                 repeats = 0
-            if _better(result, local_best):
+            if _better(result, local_best, sooner):
                 local_best = result
             policy = adapt(policy, local_best)
             if repetition_limit and repeats >= repetition_limit:

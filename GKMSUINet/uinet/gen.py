@@ -30,6 +30,8 @@ def _init(args):
     ex_idols = set(args.get("exclude_idols") or ())
     train = [it for it in pool if not it["held_out"] and loadouts.char_of(it["idol"]) not in exclude
              and it["idol"] not in ex_idols]
+    if args.get("kind"):
+        train = [it for it in train if it.get("kind") == args["kind"]]
     arch = args.get("archetype")
     if arch:
         train = [it for it in train if loadouts.archetype(it["idol"]) == arch]
@@ -300,6 +302,9 @@ def main(argv=None):
                    help="a swapped deck takes a max stamina of its new character's pool rounds")
     p.add_argument("--extra-cards", action="store_true",
                    help="the plan's offer support set joins the card pool (deck_value.extra_cards)")
+    p.add_argument("--kind", choices=("nia", "hajime", "lesson"),
+                   help="only the pool's rounds of this kind (pool.hn: N.I.A auditions, 初 auditions"
+                        "初 lessons), as real rounds and as the generated decks' templates")
     p.add_argument("--progress", help="append one JSON row per finished episode here (for the cloud kit's check)")
     p.add_argument("--policy", help="DAgger: an ONNX export of the network that plays (uinet.export)")
     p.add_argument("--beta", type=float, default=0.2, help="DAgger: share of decisions the teacher picks")
@@ -321,6 +326,8 @@ def main(argv=None):
                 exclude_idols=[x for x in a.exclude_idols.split(",") if x],
                 watched=[int(x) for x in a.watched.split(",")], char_stamina=a.char_stamina,
                 extra_cards=a.extra_cards)
+    if a.kind:
+        args["kind"] = a.kind
     if a.teacher_R:
         args.update(teacher_R=",".join(str(Path(x).resolve()) for x in a.teacher_R.split(",")), worlds_R=a.worlds_R,
                     device_R=a.device_R)

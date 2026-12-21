@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from GakumasCLI.engine.exam_loading import LoadingDeck, LoadingState
-from GakumasCLI.engine.card_data import load_master_rows
+from GakumasCLI.engine.card_data import customizes_in_order, load_master_rows
 from GakumasCLI.engine.audition import AuditionCatalog
 from GakumasCLI.engine.lessons import LessonCatalog
 from GakumasCLI.engine.produce_run import ProduceRun
@@ -334,7 +334,7 @@ class ExamLoading:
                 "current_upgrade_count": int(spec.get("current_upgrade_count", spec.get("base_upgrade_count") or 0) or 0),
                 "temporary_upgrade_count": 0,
                 "support_upgrade_ids": [],
-                "customizes": list(spec.get("customizes") or ()),
+                "customizes": customizes_in_order(master.cards, spec["produce_card_id"], spec.get("customizes")),
                 "origin_type": spec.get("origin_type", 0),
                 "is_initial": bool(spec.get("is_initial")),
                 "play_move_position_type": 5,

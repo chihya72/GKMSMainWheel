@@ -231,7 +231,7 @@ class MainMixin:
             old_up = c["up"]
             c["deleted"] = True
             up = old_up if (it["id"], old_up) in self.d.cards else 0
-            self._new_card(it["id"], up, fire=False)
+            self._note_gain(self._new_card(it["id"], up, fire=False), "change")
             self.log(f"换卡：{self.card_name(c['id'], old_up)} → {self.card_name(it['id'], up)}", kind="card")
             self._push({"t": "fire", "phase": "CHANGE_PRODUCE_CARD", "ev": {"card": c["id"], "upgrade": old_up}})
         else:
@@ -253,17 +253,18 @@ class MainMixin:
     # -- the end: rating, grade, the memory --------------------------------------------------------------------------
     def _auto_main_end(self, t):
         from GakumasCLI.produce import produce_effects as pe
+        from GKMSPS.ps.targets import standings
         s = self.s
         a1, a2 = s["auditions"].get("mid1") or {}, s["auditions"].get("final") or {}
         params = [s["params"][a] for a in ATTRS]
-        round1 = int(a1.get("score", 0)) * 12 // 10
+        round1 = pe.hif_point(int(a1.get("score", 0)))
         rating = pe.hif_rating(params, a2.get("star_before", s["star"]), round1, int(a2.get("score", 0)), s["star_permil"])
         grade = pe.rank_of(rating)
         mem = self.generate_memory(rating, grade, "memory/gen#regen0")
         s["done"] = True
         s["queue"].clear()
         s["result"] = {"outcome": "memory", "rating": rating, "grade": grade, "round1_point": round1,
-                       "round2": int(a2.get("score", 0)), "memory": mem}
+                       "round2": int(a2.get("score", 0)), "memory": mem, "standings": standings(a1, a2)}
         self.log(f"本戦结束：评价 {rating:,}（{grade}）", kind="end")
 
     def generate_memory(self, rating, grade, label):

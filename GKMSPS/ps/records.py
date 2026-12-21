@@ -252,17 +252,23 @@ def from_inventory(inv):
     out, skipped = [], 0
     for row in inv.get("user_idol_card_list") or ():
         try:
-            prima = (bool(row.get("is_prima_stella")) and bool(data().prima_card(str(row.get("idol_card_id") or "")))
-                     and int(row.get("level_limit_rank") or 0) >= PRIMA_STELLA_RANK)
+            ll_rank = _int(row.get("level_limit_rank", 0), 0, 99, "偶像卡特訓")
+            pot_rank = _int(row.get("potential_rank", 0), 0, 99, "偶像卡才能開花")
+            upgraded_at = row.get("prima_stella_upgraded_time")
+            has_prima_time = int(upgraded_at or 0) > 0 if str(upgraded_at or "0").lstrip("-").isdigit() else bool(upgraded_at)
+            prima = ((bool(row.get("is_prima_stella")) or has_prima_time)
+                     and bool(data().prima_card(str(row.get("idol_card_id") or "")))
+                     and ll_rank >= PRIMA_STELLA_RANK)
             out.append(("idol", idol({"id": row.get("idol_card_id"),
-                                      "level_limit_rank": row.get("level_limit_rank", 0),
-                                      "potential_rank": row.get("potential_rank", 0), "prima_stella": prima})))
+                                      "level_limit_rank": ll_rank,
+                                      "potential_rank": pot_rank, "prima_stella": prima})))
         except (RecordError, ValueError, TypeError, KeyError):
             skipped += 1
     for row in inv.get("user_support_card_list") or ():
         try:
+            limit_rank = _int(row.get("level_limit_rank", row.get("limit_rank", 0)), 0, 4, "支援卡突破")
             out.append(("support", support({"id": row.get("support_card_id"), "level": row.get("level", 1),
-                                            "limit_rank": row.get("level_limit_rank", row.get("limit_rank", 0))})))
+                                            "limit_rank": limit_rank})))
         except (RecordError, ValueError, TypeError, KeyError):
             skipped += 1
     for row in inv.get("user_memory_list") or ():

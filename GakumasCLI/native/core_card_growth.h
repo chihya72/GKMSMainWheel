@@ -71,7 +71,7 @@ GK_FN void append_card_grows(Core *c, int slot, const int32_t *ids, int n) {
         }
         c->unsup = 0; c->unsup_info = info_before;
     }
-    c->resolved_valid &= ~(uint64_t(1) << slot);
+    c->resolved_valid.word[slot >> 6] &= ~(uint64_t(1) << (slot & 63));
     refresh_card(c, slot);
 }
 
@@ -293,7 +293,7 @@ GK_FN void apply_card_grow(Core *c, const Eff *e) {
         const Card *cd = &c->g.cards[slot];
         if (search->pos == 2) {
             int found = 0;
-            if (S->_in_turn_start && S->client_turn_end_order) {
+            if (c->predict || (S->_in_turn_start && S->client_turn_end_order)) {
                 for (int j = 0; j < zlen(c, Z_HAND); j++) if (zget(c, Z_HAND, j) == slot) found = 1;
             } else {
                 const CardNo *numbers = !S->_in_turn_start && c->live_hand_valid ? c->live_hand : S->turn_start_hand_numbers;

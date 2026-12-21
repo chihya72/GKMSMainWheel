@@ -6,11 +6,11 @@
 #include <stdint.h>
 #endif
 
-#define GKMS_LAYOUT_VERSION 22
+#define GKMS_LAYOUT_VERSION 27
 #define GKMS_MAGIC 0x534D4B47u
 #define GKMS_NONE_I64 INT64_MIN
-#define GKMS_MAX_CARDS 64
-#define GKMS_MAX_ZONE 64
+#define GKMS_MAX_CARDS 256
+#define GKMS_MAX_ZONE 256
 #define GKMS_MAX_TES 48
 #define GKMS_MAX_EFFECT_IDS 16
 #define GKMS_MAX_ENCHANTS 48
@@ -21,7 +21,7 @@
 #define GKMS_MAX_LAYERS 64
 #define GKMS_MAX_TG_LAYERS 16
 #define GKMS_MAX_TIMER_IDS 16
-#define GKMS_MAX_CUSTOMIZES 4
+#define GKMS_MAX_CUSTOMIZES 12
 #define GKMS_MAX_GROWS 256
 #define GKMS_MAX_SUPPORT_UP 4
 #define GKMS_MAX_TURN_TYPES 32
@@ -59,8 +59,8 @@ typedef struct Card {
     uint8_t is_end_turn_lost;
     uint8_t has_customizes;
     int32_t n_customizes;
-    int32_t customize_id[4];
-    int32_t customize_count[4];
+    int32_t customize_id[12];
+    int32_t customize_count[12];
     uint8_t has_origin_type;
     int32_t origin_type;
     uint8_t has_is_initial;
@@ -85,7 +85,7 @@ typedef struct Card {
     int16_t fusion_top1;
     int8_t p4_group;
 } Card;
-/* sizeof 1224 */
+/* sizeof 1288 */
 
 typedef struct CardEnchantSpec {
     int32_t id;
@@ -344,8 +344,8 @@ typedef struct ExamStateP {
     CostChange play_card_cost_changes[8];
     int32_t playing_card;
     int32_t n_force;
-    int16_t force[64];
-    uint8_t force_has_resolved[64];
+    int16_t force[256];
+    uint8_t force_has_resolved[256];
     int32_t n_pending_installs;
     int32_t pending_installs[48];
     SelectQueue select_index_queue;
@@ -359,8 +359,12 @@ typedef struct ExamStateP {
     int64_t meta_stage;
     int64_t meta_before_turns;
     int64_t parameter_buff_multiple_fresh_turn;
+    int64_t turn_consumed_stamina;
+    int32_t n_missions;
+    int32_t mission_trigger[3];
+    int32_t mission_hits[3];
 } ExamStateP;
-/* sizeof 135560 */
+/* sizeof 136176 */
 
 typedef struct GkmsState {
     uint32_t magic;
@@ -388,22 +392,22 @@ typedef struct GkmsState {
     int64_t d_turn_start_distribute;
     uint8_t d_has_grow_registry;
     int32_t d_n_grow_registry;
-    GrowRegistry d_grow_registry[64];
+    GrowRegistry d_grow_registry[256];
     uint8_t d_has_pending_move;
     int32_t d_n_pending_move;
     int16_t d_pending_move_slot[8];
     int32_t d_pending_move_n[8];
     int32_t d_pending_move_eff[8][4];
-    uint64_t d_move_fired;
+    uint64_t d_move_fired[4];
     int64_t p_stamina;
     int64_t p_max_stamina;
     int32_t n_cards;
-    Card cards[64];
+    Card cards[256];
     int32_t zone_n[7];
-    int16_t zone[7][64];
+    int16_t zone[7][256];
     ExamStateP st;
 } GkmsState;
-/* sizeof 281792 */
+/* sizeof 735424 */
 
-#define GKMS_STATE_SIZE 281792
-/* offsets: magic=0, version=4, round_seed=8, s_turn=16, s_finished=24, s_cleared=25, n_drinks=28, drinks=32, rng=64, d_initialized=68, d_current_turn=72, d_current_parameter_type=80, d_has_turn_parameter_types=88, d_n_turn_parameter_types=92, d_turn_parameter_types=96, d_n_turn_used_support_ids=352, d_turn_used_support_ids=356, d_get_card_upgrade_count=392, d_generated_card_count=400, d_is_hand_hold=408, d_hold_limit=416, d_hand_limit=424, d_turn_start_distribute=432, d_has_grow_registry=440, d_n_grow_registry=444, d_grow_registry=448, d_has_pending_move=66752, d_n_pending_move=66756, d_pending_move_slot=66760, d_pending_move_n=66776, d_pending_move_eff=66808, d_move_fired=66936, p_stamina=66944, p_max_stamina=66952, n_cards=66960, cards=66968, zone_n=145304, zone=145332, st=146232 */
+#define GKMS_STATE_SIZE 735424
+/* offsets: magic=0, version=4, round_seed=8, s_turn=16, s_finished=24, s_cleared=25, n_drinks=28, drinks=32, rng=64, d_initialized=68, d_current_turn=72, d_current_parameter_type=80, d_has_turn_parameter_types=88, d_n_turn_parameter_types=92, d_turn_parameter_types=96, d_n_turn_used_support_ids=352, d_turn_used_support_ids=356, d_get_card_upgrade_count=392, d_generated_card_count=400, d_is_hand_hold=408, d_hold_limit=416, d_hand_limit=424, d_turn_start_distribute=432, d_has_grow_registry=440, d_n_grow_registry=444, d_grow_registry=448, d_has_pending_move=265664, d_n_pending_move=265668, d_pending_move_slot=265672, d_pending_move_n=265688, d_pending_move_eff=265720, d_move_fired=265848, p_stamina=265880, p_max_stamina=265888, n_cards=265896, cards=265904, zone_n=595632, zone=595660, st=599248 */

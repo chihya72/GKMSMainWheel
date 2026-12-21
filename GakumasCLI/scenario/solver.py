@@ -156,17 +156,28 @@ def _session_entry_state(session):
     }
 
 
+def _state_bytes(session) -> bytes:
+    """The state part of the two digests below: its portable encoding, or, for a native state the portable record
+    has no field for (a card in the REMOVE zone, a シンクロ bundle or stage), the exported state itself.
+    """
+    from GakumasCLI.native.native_session import NativeUnsupported, portable_bytes
+    try:
+        return portable_bytes(session)
+    except NativeUnsupported as exc:
+        if exc.where != "synchro":
+            raise
+        return b"GKN" + bytes(memoryview(session._export()).cast("B"))
+
+
 def rng_trace_hash(session) -> str:
     """the RNG evidence of a replayed route -- the digest of the final state's portable encoding, which holds the RNG
     state and what every draw did; the same for a Python and a native session (the core keeps no ``deck.rng_trace``,
     the Python telemetry this hashed before)."""
-    from GakumasCLI.native.native_session import portable_bytes
-    return hashlib.sha256(portable_bytes(session)).hexdigest()
+    return hashlib.sha256(_state_bytes(session)).hexdigest()
 
 
 def entry_state_hash(session) -> str:
     """Return a stable identity for the exact session state before solving."""
-    from GakumasCLI.native.native_session import portable_bytes
     produce = getattr(session, "produce", None)
     server_draw = getattr(produce, "server_draw", None)
     fixed = {
@@ -183,7 +194,7 @@ def entry_state_hash(session) -> str:
     }
     payload = json.dumps(_jsonable(fixed), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     h = hashlib.sha256(payload.encode("utf-8"))
-    h.update(portable_bytes(session))
+    h.update(_state_bytes(session))
     return h.hexdigest()
 
 

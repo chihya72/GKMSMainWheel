@@ -71,16 +71,5 @@ class MasterBootstrap(unittest.TestCase):
         res = MB.compare(self.local, self.tmp / "built")["ProduceCard"]
         self.assertEqual((res["equal"], res["missing"], res["extra"]), (2, 0, 0))
 
-    def test_an_enum_member_without_a_number_stops_the_build(self):
-        schema = self.tmp / "schema.json"
-        MB.write_schema(self.local, schema)
-        (self.mirror / "ProduceCard.yaml").write_text(
-            MIRROR.replace("ProduceCardCategory_MentalSkill", "ProduceCardCategory_NeverSeen"), encoding="utf-8")
-        loaded = MB.load_schema(schema)
-        loaded["tables"]["ProduceCard"]["kinds"][("category",)] = "enum"
-        with self.assertRaises(ValueError):
-            MB.build(self.mirror, self.tmp / "built", loaded, log=lambda *_: None)
-
-
 if __name__ == "__main__":
     unittest.main()

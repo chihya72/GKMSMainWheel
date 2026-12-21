@@ -34,7 +34,7 @@ static const uint64_t *gk_phase_masks(const MasterDesc *M) {
 
 extern "C" {
 // gk_exam_rules_version: the version of the exam rules this core implements.
-GK_API int gk_exam_rules_version(void) { return 77; }
+GK_API int gk_exam_rules_version(void) { return 91; }
 GK_API int gk_state_size(void) { return (int)sizeof(GkmsState); }
 // the native session binding (native/native_session.py); gk_api_version rises with every change to these calls.
 GK_API int gk_api_version(void) { return 6; }
@@ -186,22 +186,31 @@ GK_API int gk_forecast_statuses(const void *core, ForecastStatus *out, int capac
         if (n >= capacity) return -1;
         out[n++] = {c->tes_serial[i], i, 0, 0};
     }
-    for (int i = 0; i < q->n; i++) {
-        for (int first = 0; first < q->nids[i];) {
-            int serial = c->timer_serial[i][first], end = first + 1;
-            while (serial && end < q->nids[i] && c->timer_serial[i][end] == serial) end++;
-            if (n >= capacity) return -1;
-            out[n++] = {serial, ~i, first, end - first};
-            first = end;
+    const TimerQueue *endq = &s->end_turn_timer_queue;
+    for (int kind = 0; kind < 2; ++kind) {
+        const TimerQueue *timers = kind ? endq : q;
+        const auto serials = kind ? c->end_timer_serial : c->timer_serial;
+        for (int i = 0; i < timers->n; i++) {
+            for (int first = 0; first < timers->nids[i];) {
+                int serial = serials[i][first], end = first + 1;
+                while (serial && end < timers->nids[i] && serials[i][end] == serial) end++;
+                if (n >= capacity) return -1;
+                out[n++] = {serial, ~(i + (kind ? q->n : 0)), first, end - first};
+                first = end;
+            }
         }
     }
-    if (n > 1) std::sort(out, out + n, [q](const ForecastStatus &a, const ForecastStatus &b) {
+    auto due = [q, endq](int i) { return i < q->n ? q->turn[i] : endq->turn[i - q->n]; };
+    if (n > 1) std::sort(out, out + n, [due](const ForecastStatus &a, const ForecastStatus &b) {
         if (a.serial != b.serial) return a.serial < b.serial;
         if (a.slot >= 0 || b.slot >= 0) {
             if ((a.slot >= 0) != (b.slot >= 0)) return a.slot >= 0;
             return a.slot < b.slot;
         }
-        if (a.slot != b.slot) return q->turn[~a.slot] < q->turn[~b.slot];
+        if (a.slot != b.slot) {
+            if (due(~a.slot) != due(~b.slot)) return due(~a.slot) < due(~b.slot);
+            return ~a.slot < ~b.slot;
+        }
         return a.first < b.first;
     });
     return n;
@@ -212,7 +221,10 @@ GK_API int gk_forecast_statuses_with_cards(const void *core, ForecastStatus *out
     int n = gk_forecast_statuses(core, out, capacity);
     for (int i = 0; i < n; i++) {
         const ForecastStatus &row = out[i];
-        cards[i] = row.slot >= 0 ? c->tes_has_card[row.slot] : c->timer_has_card[~row.slot][row.first];
+        int first_end = c->g.st.effect_timer_queue.n;
+        if (row.slot >= 0) cards[i] = c->tes_has_card[row.slot];
+        else if (~row.slot < first_end) cards[i] = c->timer_has_card[~row.slot][row.first];
+        else cards[i] = c->end_timer_has_card[~row.slot - first_end][row.first];
     }
     return n;
 }
@@ -345,7 +357,7 @@ GK_API int gk_policy_search(const void *root, const SearchParams *P, const Prior
     return out->status;
 }
 // a timeline's rules (core_rules.h).
-GK_API int gk_timeline_version(void) { return 3; }
+GK_API int gk_timeline_version(void) { return 4; }
 GK_API int gk_rule_table_size(void) { return (int)sizeof(RuleTable); }
 // gk_policy_search with rules; rules NULL or n == 0 is gk_policy_search.
 GK_API int gk_policy_search_rules(const void *root, const SearchParams *P, const PriorTable *prior,

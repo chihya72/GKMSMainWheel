@@ -29,13 +29,6 @@ SCENARIOS = (("hajime", "初"), ("nia", "N.I.A"), ("hif", "H.I.F"))
 HEADLINE = {"hajime": "produce-006:18:1", "nia": "produce-005:18:4", "hif": "produce-008:18:1"}
 BALANCED_SECOND_SHARE = 0.72
 
-FALLBACK_ORDER = {
-    "hski": "ViDaVo", "ttmr": "VoDaVi", "fktn": "DaViVo", "atbm": "DaVoVi", "amao": "VoViDa", "kllj": "ViDaVo",
-    "kcna": "DaViVo", "ssmk": "DaViVo", "shro": "VoDaVi", "jsna": "ViVoDa", "hmsz": "VoViDa", "hume": "DaVoVi",
-    "hrnm": "ViDaVo",
-}
-_SHORT = {"Vo": "vocal", "Da": "dance", "Vi": "visual"}
-
 _CACHE = {}
 
 
@@ -115,9 +108,6 @@ def build(master_dir=None):
             first, second = (ref[a] for a in order[:2])
             idol.update(order=list(order), source="master", one_order=len(orders) == 1,
                         type="均衡" if first and second / first >= BALANCED_SECOND_SHARE else "单极", lines=lines)
-        elif character in FALLBACK_ORDER:
-            text = FALLBACK_ORDER[character]
-            idol.update(order=[_SHORT[text[i:i + 2]] for i in (0, 2, 4)], source="table", lines={})
         else:
             continue
         idols.append(idol)

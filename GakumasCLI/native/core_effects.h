@@ -21,7 +21,9 @@ GK_FN void place_in_hand(Core *c, const int16_t *slots, int n) {
 }
 
 struct SRow { int16_t slot; int8_t zone; int8_t pos; int16_t index; int16_t order; };
-#define MAX_ROWS 80
+// every row list holds each card of the round once, the card in play and the target card, so the limit follows the
+// card slots.
+#define MAX_ROWS (GKMS_MAX_CARDS + 4)
 
 GK_FN int pos_of_zone(int z) { return z == Z_HAND || z == Z_FUSED ? 2 : z == Z_DECK ? 3 : z == Z_GRAVE ? 4 : z == Z_LOST ? 5
                                               : z == Z_REMOVE ? 17 : 13; }
@@ -51,7 +53,7 @@ GK_FN int source_keep(int position, int p) {
 GK_HEAVY int source_cards(Core *c, int position, int playing, SRow *rows) {
     static const int ZORD[5] = { Z_HAND, Z_DECK, Z_GRAVE, Z_LOST, Z_HOLD };
     int n = 0;
-    if (c->R->synchro && position == 17) {
+    if (position == 17) {
         for (int i = 0; i < zlen(c, Z_REMOVE); i++) {
             if (n >= MAX_ROWS) UNSUP_RET(c, n, 0);
             SRow *r = &rows[n];
@@ -187,6 +189,8 @@ GK_FN void select_queue_pop(SelectQueue *q) {
     q->n--;
 }
 
+GK_FN int search_count(Core *c, int32_t sid);
+
 // effects.py get_search_card_list.
 GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out, int upg_only = 0) {
     const SearchRow *s = search_row(c, e->search);
@@ -257,12 +261,12 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
             int64_t count = pmin > 0 ? imax(1, pmin) : pmax;
             int64_t mx = pmax ? pmax : count;
             count = imin(imin(count, mx), nf);
-            int8_t fpos[MAX_ROWS];
-            for (int i = 0; i < nf; i++) fpos[i] = (int8_t)i;
+            int16_t fpos[MAX_ROWS];
+            for (int i = 0; i < nf; i++) fpos[i] = (int16_t)i;
             SelKey keys[MAX_ROWS];
             for (int i = 0; i < nf; i++) keys[i] = sel_value_of(c, f[i].slot);
             for (int i = 1; i < nf; i++) {
-                int8_t fp = fpos[i]; int j = i - 1;
+                int16_t fp = fpos[i]; int j = i - 1;
                 while (j >= 0 && selkey_cmp(&keys[fpos[j]], &keys[fp]) < 0) { fpos[j + 1] = fpos[j]; j--; }
                 fpos[j + 1] = fp;
             }
@@ -274,7 +278,7 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
                 return 1;
             }
             for (int i = 1; i < m; i++) {
-                int8_t fp = fpos[i]; int j = i - 1;
+                int16_t fp = fpos[i]; int j = i - 1;
                 while (j >= 0 && fpos[j] > fp) { fpos[j + 1] = fpos[j]; j--; }
                 fpos[j + 1] = fp;
             }
@@ -292,6 +296,12 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
         }
         if (!nraw || !nf) return 0;
         int64_t mn = e->has_pick_min ? e->pick_min : 0, mx = e->has_pick_max ? e->pick_max : 0;
+        if (e->pick_count_type == 2 && e->pick_ref >= 0) {
+            int held = search_count(c, e->pick_ref);
+            if (c->unsup) return 0;
+            mn = imax(0, mn - held); mx = imax(0, mx - held);
+            if (!mx || nf < mn) return 0;
+        }
         int64_t req = rng_range(c, mn, mx + 1);
         int64_t keys[MAX_ROWS];
         for (int i = 0; i < nf; i++) keys[i] = rng_signed_key(c);
@@ -331,7 +341,7 @@ GK_HEAVY void apply_card_move(Core *c, const Eff *e) {
         ExamStateP *S = ST(c);
         if (e->pick_range_type == 1 && S->select_index_queue.n) select_queue_pop(&S->select_index_queue);
         const SearchRow *sr = e->pick_range_type == 3 ? search_row(c, e->search) : 0;
-        if (sr && sr->order_type != 3) {
+        if (sr && sr->order_type != 3 && !c->R->keep_full_hand_order) {
             SRow sel[MAX_ROWS];
             int n = get_search_card_list(c, e, S->playing_card, sel);
             if (c->unsup) return;
@@ -381,14 +391,9 @@ GK_HEAVY void apply_card_move(Core *c, const Eff *e) {
         }
         for (int k = 0; k < ns; k++) for (int i = 0; i < n; i++) if (sel[i].zone == seen[k]) g[ng++] = sel[i];
         for (int i = 0; i < ng; i++) { remove_row_card(c, &g[i]); drop_support_upgrade(c, g[i].slot); }
-        int before = zlen(c, Z_DECK), pos[MAX_ROWS], order[MAX_ROWS];
-        for (int i = 0; i < ng; i++) { pos[i] = (int)rng_range(c, 0, before); order[i] = i; }
-        for (int i = 1; i < ng; i++) {
-            int x = order[i], j = i - 1;
-            while (j >= 0 && pos[order[j]] > pos[x]) { order[j + 1] = order[j]; j--; }
-            order[j + 1] = x;
-        }
-        for (int i = 0; i < ng; i++) zinsert(c, Z_DECK, pos[order[i]], g[order[i]].slot);
+        int slots[MAX_ROWS];
+        for (int i = 0; i < ng; i++) slots[i] = g[i].slot;
+        insert_batch_deck_random(c, slots, ng);
         for (int i = 0; i < ng; i++) if (g[i].slot == playing) c->g.cards[playing].type9_moved = 1;
         return;
     }
@@ -397,18 +402,18 @@ GK_HEAVY void apply_card_move(Core *c, const Eff *e) {
         drop_support_upgrade(c, sel[i].slot);
         if (mp == 2) zinsert(c, Z_DECK, 0, sel[i].slot);
         else if (mp == 3) zappend(c, Z_DECK, sel[i].slot);
-        else if (mp == 4) zinsert(c, Z_DECK, (int)rng_range(c, 0, zlen(c, Z_DECK)), sel[i].slot);
+        else if (mp == 4) zinsert(c, Z_DECK, (int)rng_range(c, 0, zlen(c, Z_DECK) + c->M->es_fix_deck_random), sel[i].slot);
         else if (mp == 5) zappend(c, Z_GRAVE, sel[i].slot);
         else if (mp == 6) {
             zappend(c, Z_LOST, sel[i].slot);
-            if (c->running_tes >= 0) c->lost_by_enchant |= uint64_t(1) << (sel[i].slot & 63);
+            if (c->running_tes >= 0) mark_slot(c->lost_by_enchant, sel[i].slot);
         }
         else if (mp == 7) {
             if (zlen(c, Z_HOLD) >= c->g.d_hold_limit && zlen(c, Z_HOLD) > 0) zappend(c, Z_GRAVE, zpop(c, Z_HOLD, 0));
             zappend(c, Z_HOLD, sel[i].slot);
         }
-        else if (mp == 8 && c->R->synchro) {
-            zappend(c, Z_REMOVE, sel[i].slot); c->sy_removed |= uint64_t(1) << (sel[i].slot & 63);
+        else if (mp == 8) {
+            zappend(c, Z_REMOVE, sel[i].slot); mark_slot(c->sy_removed, sel[i].slot);
         }
         else UNSUP_RET(c, mp, );
         if (sel[i].slot == playing) c->g.cards[playing].type9_moved = 1;

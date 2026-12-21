@@ -1864,6 +1864,10 @@
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_AGGRESSIVE_DEPEND_REVIEW",
 169
 ],
+"produceexameffecttypeexamaggressivemultiplereduce": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_AGGRESSIVE_MULTIPLE_REDUCE",
+249
+],
 "produceexameffecttypeexamaggressivepersearchcount": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_AGGRESSIVE_PER_SEARCH_COUNT",
 160
@@ -1976,6 +1980,10 @@
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_CARD_PLAY_AGGRESSIVE",
 42
 ],
+"produceexameffecttypeexamcardremove": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_CARD_REMOVE",
+239
+],
 "produceexameffecttypeexamcardsearcheffectplaycountbuff": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_CARD_SEARCH_EFFECT_PLAY_COUNT_BUFF",
 38
@@ -2060,6 +2068,10 @@
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_EXTRA_TURN",
 63
 ],
+"produceexameffecttypeexamforceend": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_FORCE_END",
+251
+],
 "produceexameffecttypeexamforceplaycardsearch": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FORCE_PLAY_CARD_SEARCH",
 24
@@ -2067,6 +2079,10 @@
 "produceexameffecttypeexamforceplaycardsearchwithcost": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FORCE_PLAY_CARD_SEARCH_WITH_COST",
 187
+],
+"produceexameffecttypeexamforceturnend": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_FORCE_TURN_END",
+252
 ],
 "produceexameffecttypeexamforecast": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FORECAST",
@@ -2095,6 +2111,10 @@
 "produceexameffecttypeexamfullpowerpointdependfullpowerpointgetsum": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FULL_POWER_POINT_DEPEND_FULL_POWER_POINT_GET_SUM",
 218
+],
+"produceexameffecttypeexamfullpowerpointmultiplereduce": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_FULL_POWER_POINT_MULTIPLE_REDUCE",
+250
 ],
 "produceexameffecttypeexamfullpowerpointpersearchcount": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FULL_POWER_POINT_PER_SEARCH_COUNT",
@@ -2195,6 +2215,10 @@
 "produceexameffecttypeexamlessonbuffmultiple": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_LESSON_BUFF_MULTIPLE",
 15
+],
+"produceexameffecttypeexamlessonbuffmultiplereduce": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_LESSON_BUFF_MULTIPLE_REDUCE",
+247
 ],
 "produceexameffecttypeexamlessonbuffpersearchcount": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_LESSON_BUFF_PER_SEARCH_COUNT",
@@ -2356,6 +2380,10 @@
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_PARAMETER_BUFF_MULTIPLE_PER_TURN_REDUCE",
 180
 ],
+"produceexameffecttypeexamparameterbuffmultiplereduce": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_PARAMETER_BUFF_MULTIPLE_REDUCE",
+246
+],
 "produceexameffecttypeexamparameterbuffpersearchcount": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_PARAMETER_BUFF_PER_SEARCH_COUNT",
 157
@@ -2483,6 +2511,10 @@
 "produceexameffecttypeexamreviewmultiple": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_REVIEW_MULTIPLE",
 182
+],
+"produceexameffecttypeexamreviewmultiplereduce": [
+"PRODUCE_EXAM_EFFECT_TYPE_EXAM_REVIEW_MULTIPLE_REDUCE",
+248
 ],
 "produceexameffecttypeexamreviewpersearchcount": [
 "PRODUCE_EXAM_EFFECT_TYPE_EXAM_REVIEW_PER_SEARCH_COUNT",
@@ -2656,6 +2688,10 @@
 "PRODUCE_EXAM_FIELD_STATUS_TYPE_CONDITION_THRESHOLD_MULTIPLE_DOWN",
 28
 ],
+"produceexamfieldstatustypedanceparameterup": [
+"PRODUCE_EXAM_FIELD_STATUS_TYPE_DANCE_PARAMETER_UP",
+62
+],
 "produceexamfieldstatustypedebuffcountup": [
 "PRODUCE_EXAM_FIELD_STATUS_TYPE_DEBUFF_COUNT_UP",
 58
@@ -2792,9 +2828,21 @@
 "PRODUCE_EXAM_FIELD_STATUS_TYPE_TURN_PROGRESS_UP",
 22
 ],
+"produceexamfieldstatustypeturnstaminareducesumup": [
+"PRODUCE_EXAM_FIELD_STATUS_TYPE_TURN_STAMINA_REDUCE_SUM_UP",
+60
+],
 "produceexamfieldstatustypeunknown": [
 "PRODUCE_EXAM_FIELD_STATUS_TYPE_UNKNOWN",
 0
+],
+"produceexamfieldstatustypevisualparameterup": [
+"PRODUCE_EXAM_FIELD_STATUS_TYPE_VISUAL_PARAMETER_UP",
+63
+],
+"produceexamfieldstatustypevocalparameterup": [
+"PRODUCE_EXAM_FIELD_STATUS_TYPE_VOCAL_PARAMETER_UP",
+61
 ],
 "produceexamphasetypeexamaggressiveupinterval": [
 "PRODUCE_EXAM_PHASE_TYPE_EXAM_AGGRESSIVE_UP_INTERVAL",
@@ -4421,6 +4469,7 @@ false
 "examStaminaConsumptionDownPermil": "int",
 "examStaminaReduceChange": "int",
 "examTurnEndRecoveryStamina": "int",
+"fixMoveCardDeckRandomPositionEnable": "bool",
 "fixMoveCardShuffleDeckEnable": "bool",
 "fullPowerPlayableValueAdd": "int",
 "handLimit": "int",
@@ -4742,8 +4791,10 @@ false
 "id": "other",
 "isCharacterAsset": "bool",
 "isConversion": "bool",
+"isEndTurnLost": "bool",
 "isInitial": "bool",
 "isInitialDeckProduceCard": "bool",
+"isRefine": "bool",
 "libraryHidden": "bool",
 "maxCustomizeCount": "int",
 "moveEffectTriggerType": "enum",
@@ -5055,13 +5106,15 @@ false
 "produceDescriptions/[]/exam_effect_type": "enum",
 "produceDescriptions/[]/origin_produce_exam_effect_id": "other",
 "produceDescriptions/[]/produce_card_category": "enum",
+"produceDescriptions/[]/produce_card_grow_effect_type": "enum",
 "produceDescriptions/[]/produce_description_type": "enum",
 "produceDescriptions/[]/target_id": "other",
 "produceDescriptions/[]/text": "other",
 "produceDescriptions/[]/turn": "int",
 "produceDrinkEffectIds/[]": "other",
 "rarity": "enum",
-"unlockProducerLevel": "int"
+"unlockProducerLevel": "int",
+"viewStartTime": "other"
 },
 "numeric": [
 false
@@ -5093,6 +5146,7 @@ false
 "effectValueMax": "int",
 "effectValueMin": "int",
 "id": "other",
+"isProduceCardChangeDirectUpgradeCount": "bool",
 "isResearch": "bool",
 "pickCountMax": "int",
 "pickCountMin": "int",
@@ -5165,6 +5219,7 @@ true
 "danceBad": "int",
 "danceExcellent": "int",
 "id": "other",
+"isStaticTurnParameterType": "bool",
 "produceExamBattleScoreConfigId": "other",
 "turn": "int",
 "visual": "int",
@@ -5379,6 +5434,11 @@ false
 ],
 "kinds": {
 "effectTypes/[]": "enum",
+"examMissionProduceDescriptions/[]/examEffectType": "enum",
+"examMissionProduceDescriptions/[]/originProduceExamTriggerId": "other",
+"examMissionProduceDescriptions/[]/produceDescriptionType": "enum",
+"examMissionProduceDescriptions/[]/targetId": "other",
+"examMissionProduceDescriptions/[]/text": "other",
 "fieldStatusCheckTypes/[]": "enum",
 "fieldStatusProduceCardSearchIds/[]": "other",
 "fieldStatusTypes/[]": "enum",
@@ -5519,6 +5579,7 @@ false
 "isEasy": "bool",
 "isExamEffect": "bool",
 "isHighScoreRush": "bool",
+"isRefine": "bool",
 "isResearch": "bool",
 "isUpgraded": "bool",
 "libraryHidden": "bool",
@@ -5582,6 +5643,7 @@ false
 ],
 "kinds": {
 "effectCount": "int",
+"effectCountPerTurn": "int",
 "effectTurn": "int",
 "effectType": "enum",
 "id": "other",
@@ -5872,6 +5934,121 @@ false
 ],
 "outer": [
 "Id"
+]
+},
+"RefineDefaultMemory": {
+"keys": [
+"planType"
+],
+"kinds": {
+"dance": "int",
+"planType": "enum",
+"produceCardIds/[]": "other",
+"stamina": "int",
+"visual": "int",
+"vocal": "int"
+},
+"numeric": [
+true
+],
+"outer": [
+"PlanType"
+]
+},
+"RefinePark": {
+"keys": [
+"id"
+],
+"kinds": {
+"assetId": "other",
+"id": "other",
+"name": "other",
+"planType": "enum",
+"produceEffectIds/[]": "other"
+},
+"numeric": [
+false
+],
+"outer": [
+"Id"
+]
+},
+"RefineProduceCardCustomizeGroup": {
+"keys": [
+"id",
+"produceCardId"
+],
+"kinds": {
+"id": "other",
+"produceCardCustomizeIds/[]": "other",
+"produceCardId": "other"
+},
+"numeric": [
+false,
+false
+],
+"outer": [
+"Id",
+"ProduceCardId"
+]
+},
+"RefineSetting": {
+"keys": [
+"id"
+],
+"kinds": {
+"auditionContinueCount": "int",
+"customizeRefineStepSetupCostID": "other",
+"examContestEmbedProduceCardID": "other",
+"examSettingID": "other",
+"id": "other",
+"lessonContinueCount": "int",
+"minInitialProduceCardCount": "int",
+"produceDrinkLimitCount": "int",
+"refineActionSubProduceCardSwapCount": "int"
+},
+"numeric": [
+false
+],
+"outer": [
+"Id"
+]
+},
+"RefineStepAudition": {
+"keys": [
+"id"
+],
+"kinds": {
+"id": "other",
+"produceExamBattleConfigId": "other",
+"produceExamBattleNpcGroupId": "other",
+"produceItemIds/[]": "other",
+"rankThreshold": "int"
+},
+"numeric": [
+false
+],
+"outer": [
+"Id"
+]
+},
+"RefineStepSetupCost": {
+"keys": [
+"count",
+"id"
+],
+"kinds": {
+"count": "int",
+"id": "other",
+"price": "int"
+},
+"numeric": [
+false,
+true
+],
+"outer": [
+"Id",
+"Count"
 ]
 },
 "Setting": {

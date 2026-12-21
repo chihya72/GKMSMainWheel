@@ -6,6 +6,7 @@
       python -B tools/hif_seed_solve.py solve <loadout.json> <observed.json> [--lo N --hi N] [--turns 3,2,1,...]
       python -B tools/hif_seed_solve.py validate <plain dir>... [--window 22] [--draws 9] [--full SEED]
       python -B tools/hif_seed_solve.py validate-tower <hif/loadout_Tower*_<seed>.json>... [--window 22] [--draws 6]
+      python -B tools/hif_seed_solve.py npc <loadout.json> [--seed N]
 """
 import argparse
 import json
@@ -148,6 +149,158 @@ def turns_from_seed(pool, mutable, seed):
         state ^= state >> 17
         state ^= (state << 5) & 0xFFFFFFFF
         out.append(left.pop(j))
+    return out
+
+
+# -- (SEED-07): the rivals' scores and the interval form of what is seen before the shuffle ----------------------
+def npc_score_list(score_sum, npc, turn_types):
+    """How the client spreads ``score_sum`` over the turns of one rival (GetScoreList, the same arithmetic as
+    ``_npc_score_list``, Android 3.2.1 file offset 0x7EBA15C): the three phases by op / mid / ed permil, inside a
+    phase by the attribute weights and the phase's turn attributes, the remainders +1 to the earliest turns of an
+    attribute."""
+    import math
+    ratios = [int(npc[k]) for k in ("opScorePermil", "midScorePermil", "edScorePermil")]
+    weights = [int(npc[k]) for k in ("vocalPermil", "dancePermil", "visualPermil")]
+    totals = [math.floor(_f32(_f32(_f32(score_sum) * _f32(r)) / _f32(sum(ratios)))) for r in ratios[:2]]
+    totals.append(score_sum - sum(totals))
+    count = len(turn_types)
+    lengths = [(count + 2) // 3, count // 3, (count + 1) // 3]
+    scores, offset = [], 0
+    for total, length in zip(totals, lengths):
+        types = [int(t) for t in turn_types[offset:offset + length]]
+        counts = [types.count(k) for k in (1, 2, 3)]
+        denominator = sum(w * n for w, n in zip(weights, counts))
+        if not denominator:
+            raise ValueError("a phase without a weighted turn attribute")
+        allocations = [weights[k] * total * counts[k] // denominator for k in (0, 1)]
+        allocations.append(total - sum(allocations))
+        each = [a // max(1, n) for a, n in zip(allocations, counts)]
+        remaining = [a - q * n for a, q, n in zip(allocations, each, counts)]
+        for kind in types:
+            k = kind - 1
+            scores.append(each[k] + int(remaining[k] > 0))
+            remaining[k] -= 1
+        offset += length
+    return scores
+
+
+def npc_rows(loadout):
+    """The audition's rivals in the order the client draws them (the master's rows of the NPC group), with the turn
+    count and the calls before the first of theirs (the turn attributes)."""
+    from GakumasCLI.scenario.hif import npc_count
+    doc = dict(loadout, seed=int(loadout.get("seed") or 1))
+    loading, meta = _build_loading(doc)
+    _n, rivals = npc_count(master().master_dir, meta["npc_group_id"])
+    limit = int(loading.deck.audition_limit_turn)
+    return list(rivals), limit, max(0, limit - 3)
+
+
+def npc_params(loadout, turn_types):
+    """Per rival, per turn: the least score of that turn and the width of the draw on top of it."""
+    rivals, limit, mutable = npc_rows(loadout)
+    types = [int(t) for t in turn_types]
+    if len(types) != limit:
+        raise ValueError(f"the turn row has {len(types)} entries, the audition {limit} turns")
+    rows = []
+    for index, npc in enumerate(rivals):
+        low = npc_score_list(int(npc["scoreMin"]), npc, types)
+        width = npc_score_list(int(npc["scoreMax"]) - int(npc["scoreMin"]), npc, types)
+        rows.append({"row": index, "number": int(npc["number"]), "mob": npc.get("produceExamBattleNpcMobId"),
+                     "min": low, "width": width, "first_call": mutable + index * limit})
+    return rows
+
+
+def npc_schedule(loadout, seed):
+    """Every rival's score of every turn under ``seed`` (CalculateAuditionNpc: rival-major, one call a turn, the least
+    score plus a draw of width + 1, right after the turn attributes), and the totals the client reports at the end.
+    """
+    got = opening(loadout, seed)
+    types = [int(t) for t in got["session"].deck.turn_parameter_types]
+    rows = npc_params(loadout, types)
+    rng = ExamRandom(int(seed))
+    for _ in range(rows[0]["first_call"] if rows else 0):
+        rng.next_u32()
+    for row in rows:
+        row["score"] = [low + rng.range(0, width + 1) for low, width in zip(row["min"], row["width"])]
+        row["total"] = sum(row["score"])
+    return {"turn_types": types, "rows": rows}
+
+
+def npc_static(loadout):
+    """The 選抜 rounds show running scores that grow turn by turn."""
+    doc = dict(loadout, seed=int(loadout.get("seed") or 1))
+    _loading, meta = _build_loading(doc)
+    path = Path(master().master_dir) / "ProduceStepAuditionDifficulty.jsonl"
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        row = json.loads(raw)
+        row = row.get("decoded") if isinstance(row.get("decoded"), dict) else row
+        if row.get("id") == meta.get("difficulty_id") and row.get("produceId") == meta.get("produce_id") \
+                and str((row.get("stepType") or {}).get("name", "")).endswith(str(meta.get("step_type"))):
+            return bool(row.get("isStaticNpcScore"))
+    return False
+
+
+def npc_total_sums(rows, seen):
+    """The rivals' final scores as sum constraints (call, ranges, target): ``seen`` maps a row index to the final
+    score; the draws of that rival's turns (ranges width + 1, the first after ``call`` calls) sum to ``target``.
+    """
+    out = []
+    for index, total in seen.items():
+        row = rows[index]
+        target = int(total) - sum(row["min"])
+        if not 0 <= target <= sum(row["width"]):
+            return None
+        if any(row["width"]):
+            out.append((row["first_call"], [w + 1 for w in row["width"]], target))
+    return out
+
+
+def stretch(start, end, size):
+    """(lo, span): the states whose draw of ``size`` (``(state * size) >> 32``) lands in [start, end); span 0 is every
+    state."""
+    lo = -((-(start << 32)) // size)
+    hi = -((-(end << 32)) // size)
+    return lo, (0 if hi - lo >= 1 << 32 else hi - lo)
+
+
+def turn_stretches(pool, turns):
+    """The turn attributes as interval constraints (call, lo, span): the pool is grouped by attribute and stays so as
+    picks leave it, so the attribute of turn i is one stretch of indices of a pool of len(pool) - i.
+    """
+    kinds = []
+    for t in pool:
+        if t not in kinds:
+            kinds.append(t)
+    left = {t: list(pool).count(t) for t in kinds}
+    out = []
+    for call, t in enumerate(turns):
+        t = int(t)
+        if left.get(t, 0) <= 0:
+            return None
+        size = sum(left.values())
+        start = sum(left[x] for x in kinds[:kinds.index(t)])
+        lo, span = stretch(start, start + left[t], size)
+        if span:
+            out.append((call, lo, span))
+        left[t] -= 1
+    return out
+
+
+def npc_stretches(rows, seen):
+    """The rivals' scores as interval constraints: ``seen`` maps (row index, turn index) to that turn's score (not the
+    running total).
+    """
+    out = []
+    for (index, turn), score in seen.items():
+        row = rows[index]
+        offset = int(score) - row["min"][turn]
+        if not 0 <= offset <= row["width"][turn]:
+            return None
+        if row["width"][turn]:
+            lo, span = stretch(offset, offset + 1, row["width"][turn] + 1)
+            out.append((row["first_call"] + turn, lo, span))
     return out
 
 
@@ -315,7 +468,13 @@ def main():
     t.add_argument('loadouts', nargs='+'); t.add_argument('--window', type=int, default=22)
     t.add_argument('--draws', type=int, default=6); t.add_argument('--no-turns', action='store_true')
     t.add_argument('--full-all', action='store_true', help='search all 2^32 seeds for every battle')
+    q = sub.add_parser('npc', help="every rival's score of every turn under the loadout's seed")
+    q.add_argument('loadout'); q.add_argument('--seed', type=int, default=None)
     a = ap.parse_args()
+    if a.cmd == 'npc':
+        loadout = json.loads(Path(a.loadout).read_text(encoding='utf-8'))
+        print(json.dumps(npc_schedule(loadout, int(a.seed if a.seed is not None else loadout['seed'])), ensure_ascii=False))
+        return
     if a.cmd == 'validate-tower':
         rep = validate_loadouts(a.loadouts, a.window, a.draws, not a.no_turns, a.full_all)
         ok = sum(1 for r in rep if r['true_seed_found'] and not r['others'] and r['model_is_engine'])

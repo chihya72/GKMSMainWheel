@@ -11,6 +11,7 @@ from GKMSPS.ps import seed as seedmod
 from GKMSPS.ps.data import ATTRS, PARAM_TYPE, data, name
 from GKMSPS.ps.main import MainMixin
 from GKMSPS.ps.rng import LABELS_VERSION, Rng
+from GakumasCLI.produce.produce_effects import SELECTION_STAR_BASE, SELECTION_STAR_LINE
 
 SELECTION, MAIN = "produce-007", "produce-008"
 FORMAT = "gkms.ps.produce.v1"
@@ -45,15 +46,31 @@ CHEER_ITEM = {"PRODUCE_EXAM_EFFECT_TYPE_EXAM_PARAMETER_BUFF": "pitem_01-3-266-0"
               "PRODUCE_EXAM_EFFECT_TYPE_EXAM_CONCENTRATION": "pitem_03-3-270-0",
               "PRODUCE_EXAM_EFFECT_TYPE_EXAM_FULL_POWER": "pitem_03-3-271-0"}
 MAIN_MID1 = {"star_raw": 120, "star_line": 500000, "pp": 200, "pp_line": 400000}
+STAR_KNOTS = {
+    "mid1": ((7000, 32), (15000, SELECTION_STAR_BASE["mid1"])),
+    "mid2": ((30000, 55), (70000, 88), (150000, SELECTION_STAR_BASE["mid2"])),
+    "final": ((100000, 55), (200000, 88), (400000, SELECTION_STAR_BASE["final"])),
+}
+
+
+def _reward_curve(score, knots):
+    """Piecewise linear interpolation, rounded up once before any bonuses."""
+    score = max(0, int(score))
+    x, y = 0, 0
+    for end, value in knots:
+        if score <= end:
+            return y + ((score - x) * (value - y) + end - x - 1) // (end - x)
+        x, y = end, value
+    return y
 
 
 def main_mid1_reward(score):
     """(star before the bonus, P points) of 本戦 Round 1 for its score."""
-    sc = max(0, int(score))
-    raw, line = MAIN_MID1["star_raw"], MAIN_MID1["star_line"]
-    star = min(raw, -(-(raw * (line + sc)) // (2 * line)))
-    pp = min(MAIN_MID1["pp"], -(-(125 * MAIN_MID1["pp_line"] + 75 * sc) // MAIN_MID1["pp_line"]))
+    star = _reward_curve(score, ((200000, 60), (300000, 96), (MAIN_MID1["star_line"], MAIN_MID1["star_raw"])))
+    pp = _reward_curve(score, ((200000, 150), (300000, 180), (MAIN_MID1["pp_line"], MAIN_MID1["pp"])))
     return star, pp
+
+
 # lesson tier (ProduceStepOpenLesson id) and kind per lesson day; star lessons on 2 / 9 / 15
 LESSON_DAY = {2: ("01", "star"), 4: ("01", "parameter"), 9: ("02", "star"), 11: ("02", "parameter"),
               15: ("03", "star"), 18: ("03", "parameter")}
@@ -63,9 +80,6 @@ SHOP_DAY_KIND = {5: "5", 12: "12", 16: "16", 19: "19", 1: "5"}
 SCHOOL_SUB = {"PLAN1": ("parameter_buff", "lesson_buff"), "PLAN2": ("review", "card_play_aggressive"),
               "PLAN3": ("concentration", "full_power")}
 SELECTION_REWARD = {"mid1": (20, 80), "mid2": (80, 200), "final": (100, 220)}
-SELECTION_STAR_LINE = {"mid1": 14001, "mid2": 146364, "final": 390910}
-SELECTION_STAR_BASE = {"mid1": 40, "mid2": 110, "final": 110}
-STAR_FIT = (577, 417)
 LESSON_PP = {SELECTION: 30, MAIN: 50}
 PRESENT_PP = 80
 ADD = {"VOCAL_ADDITION": "vocal", "DANCE_ADDITION": "dance", "VISUAL_ADDITION": "visual"}
@@ -77,6 +91,76 @@ SP_ADD = {"LESSON_VOCAL_SP_CHANGE_RATE_PERMIL_ADDITION": ("vocal",),
           "LESSON_SP_CHANGE_RATE_PERMIL_ADDITION": ATTRS}
 ENCHANTS = ("EXAM_STATUS_ENCHANT", "EXAM_PERMANENT_AUDITION_STATUS_ENCHANT", "EXAM_PERMANENT_LESSON_STATUS_ENCHANT")
 
+
+def _master_name(d, kind, rid, up=0):
+    """A reward's name from the master: cards with one + per upgrade, drinks and P-items by name, else the id."""
+    if kind == "card":
+        return (d.card(rid, 0).get("name") or rid) + ("+" * int(up or 0))
+    if kind == "drink":
+        return (d.drinks.get(rid) or {}).get("name") or rid
+    if kind == "item":
+        return (d.items.get(rid) or {}).get("name") or rid
+    return rid
+
+
+def describe_effects(d, eids, name_of=None):
+    """Effects as the simulator shows them, joined by 、: parameter and P point gains, stamina, the 3-choice offers,
+    deck changes (who picks, how many, 基本卡 when the search is the starters), rewards by name.
+    """
+    name_of = name_of or (lambda kind, rid, up=0: _master_name(d, kind, rid, up))
+    out = []
+    for eid in eids:
+        r = d.effect(eid)
+        et = name(r.get("produceEffectType"), "PRODUCE_EFFECT_TYPE_")
+        v = r.get("effectValueMin") or 0
+        pick = name(r.get("pickRangeType"), "PRODUCE_PICK_RANGE_TYPE_")
+        n = int(r.get("pickCountMax") or 1)
+        what = "基本卡" if "starter" in (r.get("produceCardSearchId") or "") else "技能卡"
+        if et in ADD:
+            out.append(f"{LABEL[ADD[et]]}+{v}")
+        elif et == "STAMINA_RECOVER_MULTIPLE":
+            out.append(f"回复最大体力{v // 10}%")
+        elif et == "PRODUCE_REWARD_SET":
+            res = name(r.get("produceResourceType"), "PRODUCE_RESOURCE_TYPE_")
+            out.append({"PRODUCE_CARD": "技能卡" + ("（强化）" if "upgrade_1" in eid else "") + "三选一",
+                        "PRODUCE_DRINK": "饮料三选一"}.get(res, res))
+        elif et == "PRODUCE_CARD_CHANGE_SELECT":
+            out.append("セレクトチェンジ")
+        elif et == "PRODUCE_POINT_ADDITION":
+            out.append(f"P点+{v}")
+        elif et == "STAMINA_RECOVER_FIX":
+            out.append(f"体力+{v}")
+        elif et == "MAX_STAMINA_ADDITION":
+            out.append(f"最大体力+{v}")
+        elif et == "PRODUCE_CARD_UPGRADE":
+            out.append(f"随机强化 {n} 张{what}" if pick == "RANDOM" else f"选 {n} 张{what}强化")
+        elif et == "PRODUCE_CARD_CHANGE":
+            out.append(f"随机把 {n} 张{what}换成别的卡" if pick == "RANDOM" else f"选 {n} 张{what}换掉")
+        elif et == "PRODUCE_CARD_DELETE":
+            out.append(f"随机删除 {n} 张{what}" if pick == "RANDOM" else f"选 {n} 张{what}删除")
+        elif et == "PRODUCE_REWARD":
+            for rw in r.get("produceRewards") or ():
+                kind = {"PRODUCE_CARD": "card", "PRODUCE_DRINK": "drink", "PRODUCE_ITEM": "item"}.get(
+                    name(rw.get("resourceType"), "PRODUCE_RESOURCE_TYPE_"), "")
+                out.append("获得" + str(name_of(kind, rw.get("resourceId"), rw.get("resourceLevel") or 0)))
+        else:
+            out.append(et.lower())
+    return "、".join(out)
+
+
+def suggestion_text(d, sid, name_of=None):
+    """An event choice as the simulator labels it: its effects, then what it costs or brings (体力 / P点 / a card)."""
+    name_of = name_of or (lambda kind, rid, up=0: _master_name(d, kind, rid, up))
+    g = d.suggestions[sid]
+    cost = []
+    if g.get("stamina"):
+        cost.append(f"体力-{g['stamina']}")
+    if g.get("producePoint"):
+        cost.append(f"P点-{g['producePoint']}")
+    if g.get("produceCardId"):
+        cost.append("获得" + str(name_of("card", g["produceCardId"], int(g.get("produceCardUpgradeCount") or 0))))
+    text = describe_effects(d, g.get("produceEffectIds") or (), name_of)
+    return "；".join(x for x in (text, " ".join(cost)) if x)
 
 class SimError(ValueError):
     """An action the current decision does not offer, or a formation the master cannot build."""
@@ -95,7 +179,7 @@ def ruleset():
 
 def selection_star(stage, score, star_permil):
     line, base = SELECTION_STAR_LINE[stage], SELECTION_STAR_BASE[stage]
-    raw = base if score >= line else -(-base * (STAR_FIT[0] * line + STAR_FIT[1] * max(0, score)) // (1000 * line))
+    raw = base if score >= line else _reward_curve(score, STAR_KNOTS[stage])
     return raw * (1000 + star_permil) // 1000
 
 
@@ -148,7 +232,7 @@ class Sim(MainMixin):
         return _canon(st)
 
     def state_hash(self):
-        st = {k: v for k, v in self.s.items() if k not in ("log", "ui")}
+        st = {k: v for k, v in self.s.items() if k not in ("log", "ui", "fork_initial")}
         st["rng"] = self.rng.state()
         return hashlib.sha256(_canon(st).encode("utf-8")).hexdigest()
 
@@ -203,7 +287,7 @@ class Sim(MainMixin):
                 return c
         raise SimError(f"牌组里没有编号 {n} 的卡")
 
-    def _new_card(self, cid, up=0, *, from_memory=False, customizes=None, fire=True):
+    def _new_card(self, cid, up=0, *, from_memory=False, customizes=None, fire=True, source=""):
         s = self.s
         s["next_card"] += 1
         c = {"n": s["next_card"], "id": cid, "up": int(up)}
@@ -212,6 +296,9 @@ class Sim(MainMixin):
         if from_memory:
             c["memory"] = True
         s["deck"].append(c)
+        gains = s.get("ui", {}).get("zemi_support_gains")
+        if gains is not None and source.startswith(("support_event:", "support:")):
+            gains.append(c["n"])
         if fire:
             self._push({"t": "fire", "phase": "GET_PRODUCE_CARD", "ev": {"card": cid, "upgrade": int(up)}})
         self.log(f"获得技能卡 {self.card_name(cid, up)}", kind="card", card=cid, up=int(up))
@@ -533,14 +620,24 @@ class Sim(MainMixin):
         t = self.s["queue"][0]
         if self.exam is None:
             self._open_exam(t)
+        ex = self.exam_settings()
+        line = X.plan(self.exam, budget, search_seed, ex.get("split"), transitions=transitions, goal=ex.get("goal"))
+        return self.play_exam_line(line)
+
+    def play_exam_line(self, line):
+        """Play a planned route from the current deal."""
         h = None
-        for a in X.plan(self.exam, budget, search_seed, self.exam_settings().get("split"), transitions=transitions):
+        why = "incomplete"
+        for a in line:
             if self.exam is None or self.exam.finished:
                 break
             try:
                 h = self.act_exam(a)
             except SimError:
+                why = "illegal"
                 break
+        complete = self.exam is None or self.exam.finished
+        self.s.setdefault("ui", {})["search_status"] = "complete" if complete else why
         while self.exam is not None and not self.exam.finished:
             legal = [list(x) for x in self.exam.legal_actions()]
             h = self.act_exam(legal[-1] if legal else ["end"])
@@ -585,9 +682,49 @@ class Sim(MainMixin):
         from GakumasCLI.scenario import timeline as TL
         ex = self._exam_settings_rw()
         ex["split"] = split
+        ex.pop("goal", None)
+        ex.pop("split_auto", None)
         if split:
             self.s["ui"]["split_last"] = split
         self.log(f"本场控分：{TL.split_text(split)}" if split else "本场取消控分", kind="choice")
+
+    def set_exam_auto_split(self, split):
+        """this 選抜 exam takes ``split`` (timeline.split_check's form) with its default goal -- the star line, at least
+        the pass line (timeline.goal_resolve) -- ranked before it, so the split costs neither."""
+        from GakumasCLI.scenario import timeline as TL
+        t = self.exam_task()
+        s = self.s
+        r = self.d.difficulty(s["idol"], s["produce_id"], STEP_TAIL[t["stage"]])
+        meta = {"produce_id": s["produce_id"], "step_type": STEP_TAIL[t["stage"]],
+                "rank_threshold": int(r.get("rankThreshold") or 1)}
+        goal, _why = TL.goal_resolve(None, meta, t.get("npcs") or [], s.get("max_stamina"))
+        ex = self._exam_settings_rw()
+        ex["split"], ex["goal"], ex["split_auto"] = split, goal, True
+        self.log(f"本场自动控分：{TL.split_text(split)}（先保星上限 / 过关线）", kind="choice")
+
+    def auto_settings(self):
+        """The run's auto-play settings (autoplay.DEFAULTS when none are set)."""
+        from GKMSPS.ps import autoplay as AP
+        return AP.check((self.s.get("ui") or {}).get("auto"), self.s.get("max_stamina"))
+
+    def set_auto_settings(self, doc):
+        """DOC checked (autoplay.check: safe_stamina lowered to the max stamina) and kept; returns it."""
+        from GKMSPS.ps import autoplay as AP
+        try:
+            st = AP.check(doc, self.s.get("max_stamina"))
+        except AP.AutoError as exc:
+            raise SimError(str(exc)) from exc
+        ui = self.s.setdefault("ui", {})
+        ui["auto"] = st
+        ui.setdefault("gained", [])
+        return st
+
+    def _note_gain(self, c, how):
+        """a card this run's change ("change") or 差し入れ ("present") gave -- noted once auto settings exist
+        (autoplay.gained: the 相談's delete_gained, change_pick's count)."""
+        ui = self.s.get("ui")
+        if ui is not None and "auto" in ui:
+            ui.setdefault("gained", []).append([c["n"], how])
 
     def selection_gain_preview(self, stage, parts):
         """The parameters a 選抜 exam ending at ``parts`` would give (the reward split by the score's shares, then the
@@ -730,48 +867,18 @@ class Sim(MainMixin):
         out = []
         for sid in d.details[t["detail"]].get("produceStepEventSuggestionIds") or ():
             g = d.suggestions[sid]
-            cost = []
-            if g.get("stamina"):
-                cost.append(f"体力-{g['stamina']}")
-            if g.get("producePoint"):
-                cost.append(f"P点-{g['producePoint']}")
-            if g.get("produceCardId"):
-                cost.append("获得" + self.card_name(g["produceCardId"]))
-            text = self._describe_effects(g.get("produceEffectIds") or ())
             dis = None
             if g.get("producePoint") and s["pp"] < int(g["producePoint"]):
                 dis = "P点不足"
             if t.get("kind") == "school" and g.get("stamina") and s["stamina"] < int(g["stamina"]):
                 dis = "体力不足"
-            out.append({"label": "；".join(x for x in (text, " ".join(cost)) if x), "sid": sid, "disabled": dis})
+            out.append({"label": suggestion_text(d, sid, lambda kind, rid, up=0: (
+                self.card_name(rid) if kind == "card" else _master_name(d, kind, rid, up))), "sid": sid, "disabled": dis})
         return out
 
     def _describe_effects(self, eids):
-        out = []
-        for eid in eids:
-            r = self.d.effect(eid)
-            et = name(r.get("produceEffectType"), "PRODUCE_EFFECT_TYPE_")
-            v = r.get("effectValueMin") or 0
-            if et in ADD:
-                out.append(f"{LABEL[ADD[et]]}+{v}")
-            elif et == "STAMINA_RECOVER_MULTIPLE":
-                out.append(f"回复最大体力{v // 10}%")
-            elif et == "PRODUCE_REWARD_SET":
-                res = name(r.get("produceResourceType"), "PRODUCE_RESOURCE_TYPE_")
-                out.append({"PRODUCE_CARD": "技能卡" + ("（强化）" if "upgrade_1" in eid else "") + "三选一",
-                            "PRODUCE_DRINK": "饮料三选一"}.get(res, res))
-            elif et == "PRODUCE_CARD_CHANGE_SELECT":
-                out.append("セレクトチェンジ")
-            elif et == "PRODUCE_POINT_ADDITION":
-                out.append(f"P点+{v}")
-            elif et == "STAMINA_RECOVER_FIX":
-                out.append(f"体力+{v}")
-            elif et == "PRODUCE_REWARD":
-                for rw in r.get("produceRewards") or ():
-                    out.append("获得" + str(rw.get("resourceId")))
-            else:
-                out.append(et.lower())
-        return "、".join(out)
+        return describe_effects(self.d, eids, lambda kind, rid, up=0: (
+            self.card_name(rid, up) if kind == "card" else _master_name(self.d, kind, rid, up)))
 
     def _do_suggest(self, t, o):
         s, d = self.s, self.d
@@ -784,8 +891,7 @@ class Sim(MainMixin):
             s["pp"] -= int(g["producePoint"])
         tasks = []
         if g.get("produceCardId"):
-            tasks.append({"t": "gain_card", "id": g["produceCardId"],
-                          "up": self._event_card_up(t.get("src", ""), g["produceCardId"], int(g.get("produceCardUpgradeCount") or 0))})
+            tasks.append(self._event_card_task(g, t.get("src", "")))
         eids = list(g.get("produceEffectIds") or ())
         if not g.get("alwaysSuccessful") and g.get("successProbabilityPermyriad"):
             ok = self.rng(f"event/{t['detail']}/success").uniform(10000) < int(g["successProbabilityPermyriad"])
@@ -799,8 +905,16 @@ class Sim(MainMixin):
             self._new_card(c["id"], c["up"], from_memory=True, customizes=c.get("cz"))
             self.log("回忆效果", kind="memory")
 
+    def _event_card_task(self, suggestion, source):
+        cid = suggestion["produceCardId"]
+        up = self._event_card_up(source, cid, int(suggestion.get("produceCardUpgradeCount") or 0))
+        task = {"t": "gain_card", "id": cid, "up": up}
+        if "zemi_support_gains" in self.s.get("ui", {}):
+            task["src"] = source
+        return task
+
     def _auto_gain_card(self, t):
-        self._new_card(t["id"], t.get("up", 0))
+        self._new_card(t["id"], t.get("up", 0), source=t.get("src", ""))
 
     # -- 差し入れ ---------------------------------------------------------------------------------------------------
     def _auto_present(self, t):
@@ -932,10 +1046,12 @@ class Sim(MainMixin):
             title = "技能卡三选一" + ("（强化）" if "upgrade_1" in eff else "")
             self._push({"t": "offer", "what": "card", "cands": [[c, u] for c, u in zip(cands, ups)], "kind": t["kind"],
                         "tag": t.get("tag"), "label": t["label"], "rolls": 0, "title": title,
-                        "change": t.get("change"), "effect": eff, "up_kind": up_kind})
+                        "change": t.get("change"), "effect": eff, "up_kind": up_kind,
+                        **({"src": t["src"]} if "src" in t else {})})
         else:
             cands = self._draw_drinks(t["label"], t.get("n", 3))
             self._push({"t": "offer", "what": "drink", "cands": [[c, 0] for c in cands], "label": t["label"],
+                        **({"effect": t["effect"]} if t.get("effect") else {}),
                         "title": "饮料三选一"})
 
     def _opts_offer(self, t):
@@ -995,7 +1111,9 @@ class Sim(MainMixin):
             if t.get("change") is not None:
                 self._change_card(t["change"], cid)
             else:
-                self._new_card(cid, up)
+                c = self._new_card(cid, up, source=t.get("src", ""))
+                if t.get("kind") == "present":
+                    self._note_gain(c, "present")
         else:
             self._gain_drink(cid)
 
@@ -1147,7 +1265,7 @@ class Sim(MainMixin):
         old = self.card_name(c["id"], c["up"])
         up = min(c["up"], 1 if (cid, 1) in self.d.cards else 0)
         c["deleted"] = True
-        self._new_card(cid, up, fire=False)
+        self._note_gain(self._new_card(cid, up, fire=False), "change")
         self.log(f"セレクトチェンジ：{old} → {self.card_name(cid, up)}", kind="card")
         self._push({"t": "fire", "phase": "CHANGE_PRODUCE_CARD", "ev": {"card": c["id"], "upgrade": c["up"]}})
 
@@ -1428,6 +1546,7 @@ class Sim(MainMixin):
             elif res == "PRODUCE_CARD":
                 lab = f"{SHORT_P(s)}/d{s['step']:02d}/{src}/{self._offer_kind(eid)}/offer"
                 self._push({"t": "offer_make", "what": "card", "kind": self._offer_kind(eid), "tag": self._offer_tag(eid),
+                            **({"src": src} if "zemi_support_gains" in s.get("ui", {}) else {}),
                             "label": lab, "effect": eid, "n": 3})
             elif res == "PRODUCE_DRINK":
                 if pick == "RANDOM":
@@ -1435,6 +1554,8 @@ class Sim(MainMixin):
                                                         int(e.get("pickCountMax") or 1)))
                 else:
                     self._push({"t": "offer_make", "what": "drink", "kind": "present",
+                                **({"effect": eid} if "event_activity" in eid and
+                                   s.get("ui", {}).get("zemi_outing_rewards") else {}),
                                 "label": f"{SHORT_P(s)}/d{s['step']:02d}/{src}/drink"})
             else:
                 self.log(f"未建模的奖励集 {eid}", kind="unmodelled")
@@ -1493,7 +1614,7 @@ class Sim(MainMixin):
         q = int(rw.get("quantity") or 1)
         if rt == "PRODUCE_CARD":
             for _ in range(q):
-                self._new_card(rid, self._event_card_up(src, rid, int(rw.get("resourceLevel") or 0)))
+                self._new_card(rid, self._event_card_up(src, rid, int(rw.get("resourceLevel") or 0)), source=src)
         elif rt == "PRODUCE_ITEM":
             if not any(it["id"] == rid for it in s["items"]):
                 s["items"].append({"id": rid, "n": 0})
@@ -1634,8 +1755,7 @@ class Sim(MainMixin):
                     g = d.suggestions[sugg[0]]
                     tasks = list(pre)
                     if g.get("produceCardId"):
-                        tasks.append({"t": "gain_card", "id": g["produceCardId"],
-                                      "up": self._event_card_up(src, g["produceCardId"], int(g.get("produceCardUpgradeCount") or 0))})
+                        tasks.append(self._event_card_task(g, src))
                     tasks += [{"t": "effect", "id": e, "src": src} for e in g.get("produceEffectIds") or ()]
                     self._push(*tasks)
                 else:
@@ -1668,6 +1788,7 @@ class Sim(MainMixin):
         loadout = X.loadout(self, stage)
         npcs = X.npc_scores(self, stage, self.rng(f"exam/{SHORT_P(s)}/{stage}/npc#t{t['try']}"))
         self._push({"t": "exam", "stage": stage, "try": t["try"], "seed": seed, "loadout": loadout, "npcs": npcs,
+                    "npc_numbers": [r["number"] for r in X.npc_rows(self, stage)],
                     "plays": [], "title": f"考试：{stage}", "before": {"stamina": s["stamina"], "drinks": list(s["drinks"])}})
 
     def _open_exam(self, t):
@@ -1723,7 +1844,10 @@ class Sim(MainMixin):
         s["stamina"] = min(s["max_stamina"], max(0, res["stamina"]))
         s["drinks"] = res["drinks_left"]
         rec = {"score": score, "rank": rank, "threshold": threshold, "npcs": t["npcs"], "try": t["try"],
-               "parts": res["parts"], "star_before": s["star"], "seed": t["seed"]}
+               "parts": res["parts"], "star_before": s["star"], "seed": t["seed"],
+               "end_stamina": s["stamina"], "drinks_left": len(s["drinks"])}
+        if "npc_numbers" in t:
+            rec["npc_numbers"] = t["npc_numbers"]
         self.log(f"考试结束：{score:,} 分，第 {rank} 名（过关线第 {threshold} 名）", kind="exam")
         if rank <= threshold:
             self._passed(stage, rec, t["try"], t["before"])
@@ -1800,13 +1924,15 @@ class Sim(MainMixin):
             star = selection_star(stage, rec["score"], s["star_permil"])
             s["star"] += star
             rec.update(param_base=base, param_gain=gains, star_gain=star)
-            self.log(f"试验奖励：Vo+{gains[0]} Da+{gains[1]} Vi+{gains[2]} 星+{star}", kind="gain")
+            note = "（线下星性估算）" if rec["score"] < SELECTION_STAR_LINE[stage] else ""
+            self.log(f"试验奖励：Vo+{gains[0]} Da+{gains[1]} Vi+{gains[2]} 星+{star}{note}", kind="gain")
         elif stage == "mid1":
             raw, pp = main_mid1_reward(rec["score"])
             star = self._add_star(raw)
             s["pp"] += pp
             rec.update(star_gain=star, pp_gain=pp)
-            self.log(f"本戦 Round 1：星+{star} P点+{pp}", kind="gain")
+            note = "（低分奖励估算）" if rec["score"] < MAIN_MID1["star_line"] else ""
+            self.log(f"本戦 Round 1：星+{star} P点+{pp}{note}", kind="gain")
         else:
             from GakumasCLI.produce import produce_effects as pe
             rec["star_before"] = s["star"]

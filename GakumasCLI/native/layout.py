@@ -8,10 +8,10 @@ import math
 import re
 
 NONE_I64 = -(2 ** 63)
-LAYOUT_VERSION = 22
+LAYOUT_VERSION = 27
 
-MAX_CARDS = 64
-MAX_ZONE = 64
+MAX_CARDS = 256
+MAX_ZONE = MAX_CARDS
 MAX_TES = 48
 MAX_EFFECT_IDS = 16
 MAX_ENCHANTS = 48
@@ -22,7 +22,7 @@ MAX_TUPLE = 5
 MAX_LAYERS = 64
 MAX_TG_LAYERS = 16
 MAX_TIMER_IDS = 16
-MAX_CUSTOMIZES = 4
+MAX_CUSTOMIZES = 12
 MAX_GROWS = 256
 MAX_SUPPORT_UP = 4
 MAX_TURN_TYPES = 32
@@ -300,6 +300,8 @@ def _state_fields():
         ("n_turn_start_hand_numbers", C.c_int32), ("turn_start_hand_numbers", CardNo * MAX_SMALL),
         ("fusion_delta", C.c_int64 * 4), ("meta_stage", C.c_int64), ("meta_before_turns", C.c_int64),
         ("parameter_buff_multiple_fresh_turn", C.c_int64),
+        ("turn_consumed_stamina", C.c_int64),
+        ("n_missions", C.c_int32), ("mission_trigger", C.c_int32 * 3), ("mission_hits", C.c_int32 * 3),
     ]
     return f
 
@@ -326,7 +328,7 @@ class GkmsState(C.Structure):
         ("d_has_pending_move", C.c_uint8), ("d_n_pending_move", C.c_int32),
         ("d_pending_move_slot", C.c_int16 * MAX_PENDING_MOVE),
         ("d_pending_move_n", C.c_int32 * MAX_PENDING_MOVE), ("d_pending_move_eff", (C.c_int32 * 4) * MAX_PENDING_MOVE),
-        ("d_move_fired", C.c_uint64),
+        ("d_move_fired", C.c_uint64 * (MAX_CARDS // 64)),
         ("p_stamina", C.c_int64), ("p_max_stamina", C.c_int64),
         ("n_cards", C.c_int32), ("cards", Card * MAX_CARDS),
         ("zone_n", C.c_int32 * 7), ("zone", (C.c_int16 * MAX_ZONE) * 7),
@@ -345,9 +347,9 @@ DECK_KEYS = ("initialized", "current_turn", "current_parameter_type", "turn_para
 # string table
 # ---------------------------------------------------------------------------
 class Ctx:
-    def __init__(self, strings, round_seed=0, master=None):
-        self.strings = list(strings)
-        self.index = {s: i for i, s in enumerate(self.strings)}
+    def __init__(self, strings, round_seed=0, master=None, *, index=None):
+        self.strings = list(strings) if index is None else strings
+        self.index = {s: i for i, s in enumerate(self.strings)} if index is None else index
         self.round_seed = round_seed
         self.master = master
 
@@ -457,6 +459,12 @@ def _timer_id(ctx, v):
     """a negative timer id is an indirect timer (~sid -> \"~\" + id)."""
     v = int(v)
     return "~" + ctx.s(~v) if v < 0 else ctx.s(v)
+
+
+def timer_entries(queue, ctx):
+    """The queue in installation order, including indirect effects."""
+    return [(int(queue.turn[i]), [_timer_id(ctx, queue.ids[i][j]) for j in range(queue.nids[i])])
+            for i in range(queue.n)]
 
 
 def _unopt(v):
@@ -743,9 +751,10 @@ def pack(decoded, ctx: Ctx) -> GkmsState:
         for k, eid in enumerate(rec["effect_ids"]):
             g.d_pending_move_eff[i][k] = ctx.sid(eid)
         g.d_n_pending_move += 1
-    g.d_move_fired = 0
+    g.d_move_fired[:] = (0,) * (MAX_CARDS // 64)
     for item in dk.get("move_effect_fired") or ():
-        g.d_move_fired |= 1 << card_ref(item, "move effect fired card")
+        slot = card_ref(item, "move effect fired card")
+        g.d_move_fired[slot // 64] |= 1 << (slot % 64)
 
     st = _rec(top["state"], "state")
     s = g.st
@@ -955,6 +964,15 @@ def pack(decoded, ctx: Ctx) -> GkmsState:
         _cardno_pack(x, s.turn_start_hand_numbers[i], ctx, "turn_start_hand_numbers")
     known.add("parameter_buff_multiple_fresh_turn")
     s.parameter_buff_multiple_fresh_turn = _opt(st.get("parameter_buff_multiple_fresh_turn"))
+    known.add("tops_missions")
+    missions = st.get("tops_missions", ())
+    _cap(len(missions), len(s.mission_trigger), "Refine missions")
+    s.n_missions = len(missions)
+    for i, (trigger, count) in enumerate(missions):
+        s.mission_trigger[i] = ctx.sid(trigger)
+        s.mission_hits[i] = _int(count, "mission_hits")
+    known.add("turn_consumed_stamina")
+    s.turn_consumed_stamina = _int(st.get("turn_consumed_stamina", 0), "turn_consumed_stamina")
     known |= {"_timed_gain_layers", "active_enchants", "debuff_since", "effect_play_count_buffs",
               "effect_timer_queue", "end_turn_timer_queue", "play_card_cost_changes", "playing_card", "select_index_queue",
               "trigger_effect_limits", "trigger_effect_spent_totals", "trigger_effect_states",
@@ -1090,8 +1108,8 @@ def unpack(g: GkmsState, ctx: Ctx):
         deck[1].append(("dynamic_grow_by_number", (kind, entries)))
     if g.d_has_pending_move:
         deck[1].append(("pending_move_effects", pending_move))
-    if g.d_move_fired:
-        deck[1].append(("move_effect_fired", [ref(i) for i in range(MAX_CARDS) if g.d_move_fired >> i & 1]))
+    if any(g.d_move_fired):
+        deck[1].append(("move_effect_fired", [ref(i) for i in range(MAX_CARDS) if g.d_move_fired[i // 64] >> (i % 64) & 1]))
     produce = ("$rec", [("stamina", int(g.p_stamina)), ("max_stamina", int(g.p_max_stamina)), ("trace", [])])
     s = g.st
     st = {}
@@ -1152,8 +1170,7 @@ def unpack(g: GkmsState, ctx: Ctx):
         tq = getattr(s, qname)
         if tq.n < 0:
             continue
-        st[qname] = (("$map", [(int(tq.turn[i]), [_timer_id(ctx, tq.ids[i][j]) for j in range(tq.nids[i])])
-                               for i in range(tq.n)]) if tq.n else ("$rec", []))
+        st[qname] = ("$map", timer_entries(tq, ctx)) if tq.n else ("$rec", [])
     for name in STATE_TUPLE_LISTS:
         tl = getattr(s, name)
         st[name] = _unpack_state_tuple_list(name, tl, ctx)
@@ -1195,6 +1212,10 @@ def unpack(g: GkmsState, ctx: Ctx):
                                      for i in range(s.n_turn_start_hand_numbers)]
     if s.parameter_buff_multiple_fresh_turn != NONE_I64:
         st["parameter_buff_multiple_fresh_turn"] = int(s.parameter_buff_multiple_fresh_turn)
+    if s.n_missions:
+        st["tops_missions"] = [[ctx.s(s.mission_trigger[i]), int(s.mission_hits[i])] for i in range(s.n_missions)]
+    if s.turn_consumed_stamina:
+        st["turn_consumed_stamina"] = int(s.turn_consumed_stamina)
     return ("$rec", [("format", "gkms.native_state.v2"), ("session", session), ("rng", int(g.rng)),
                      ("zones", zones), ("deck", deck), ("produce", produce), ("state", ("$rec", list(st.items())))])
 
@@ -1216,7 +1237,8 @@ def _ctype_decl(t, name):
 
 
 def gen_header():
-    out = ["/* generated by GakumasCLI/native/layout.py -- do not edit */",
+    out = ["// Copyright (C) 2026 花吹雪また一年P",
+           "/* generated by GakumasCLI/native/layout.py -- do not edit */",
            "#pragma once", "#ifndef __CUDACC_RTC__", "#include <stdint.h>", "#endif", "",
            f"#define GKMS_LAYOUT_VERSION {LAYOUT_VERSION}", f"#define GKMS_MAGIC 0x{MAGIC:08X}u",
            "#define GKMS_NONE_I64 INT64_MIN"]

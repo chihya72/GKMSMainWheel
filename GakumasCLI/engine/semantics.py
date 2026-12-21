@@ -489,6 +489,7 @@ ENGINE_IMPLEMENTATION = {
         114: "calibrated",
         115: "calibrated",
         51: "master_only",
+        207: "master_only",
         219: "master_only",
     },
     "grow_types": {
@@ -516,6 +517,8 @@ ENGINE_IMPLEMENTATION = {
         21: "calibrated",
         **{p: "master_only" for p in (6, 28, 35, 41, 43, 44)},
         25: "calibrated",
+        8: "calibrated",
+        59: "calibrated",
         37: "master_only",
         38: "master_only",
         39: "master_only",

@@ -18,16 +18,11 @@ FAILURES = []
 HANDBACKS = []
 OPENS = []
 ZONE = {"deck": 0, "hand": 1, "grave": 2, "hold": 3, "lost": 4}
-GK_BIND_EVENTS, GK_BIND_SELECTS, GK_BIND_CANDS = 64, 8, 80
+GK_BIND_EVENTS, GK_BIND_SELECTS, GK_BIND_CANDS = 64, 8, L.MAX_CARDS
 GK_SPLIT_SOURCES = 32
 REASONS = {1: "本回合没有剩余行动", 2: "当前状态禁止使用", 3: "使用条件未满足"}
 STATUS_LABELS = {5: "集中", 6: "好印象", 7: "やる気", 8: "好調", 9: "絶好調"}
 COST_TYPE_NAMES = {}
-
-
-def backend(options=None):
-    """The engine the follower's sessions run on: ``native``."""
-    return "native"
 
 
 class NativeUnsupported(RuntimeError):
@@ -89,13 +84,16 @@ class BindLog(C.Structure):
                 ("ss", BindSource * GK_SPLIT_SOURCES)]
 
 
+GK_OPEN_STATUSES = 64
+
+
 class OpenStatus(C.Structure):
     _fields_ = [("type", C.c_int32), ("sid", C.c_int32), ("a0", C.c_int64)]
 
 
 class OpenDesc(C.Structure):
     """core_base.h OpenDesc -- what ExamSession.start_turn reads at turn 1 beyond the state."""
-    _fields_ = [("n_status", C.c_int32), ("pad", C.c_int32), ("status", OpenStatus * 32),
+    _fields_ = [("n_status", C.c_int32), ("once_per_turn", C.c_uint64), ("status", OpenStatus * GK_OPEN_STATUSES),
                 ("has_param_values", C.c_int32), ("n_values", C.c_int32),
                 ("value_type", C.c_int64 * 3), ("value_value", C.c_int64 * 3),
                 ("audition_limit_turn", C.c_int64), ("npc_advances", C.c_int64), ("prefix_advances", C.c_int64),
@@ -117,7 +115,7 @@ def _pack_unopened(session, rnd):
         if getattr(obj, name, None) is None:
             setattr(obj, name, value)
     try:
-        v, _ = P.decode(P.encode_session(session, rnd.rm))
+        v = P.Encoder(rnd.rm, P.card_index(session)).tagged(P.portable_view(session))
         return L.pack(v, rnd.ctx)
     except L.Unsupported as exc:
         raise NativeUnsupported("open", f"pack: {str(exc)[:160]}") from None
@@ -135,7 +133,7 @@ def open_desc(session, rnd, g):
     if getattr(session.config, "opening_statuses_are_observed", False):
         raise NativeUnsupported("open", "opening statuses observed (a replay runner)")
     rows = session.opening_statuses()
-    if len(rows) > 32:
+    if len(rows) > GK_OPEN_STATUSES:
         raise NativeUnsupported("open", f"{len(rows)} opening statuses")
     for i, row in enumerate(rows):
         if row.get("status_type") != "TriggerEffect":
@@ -143,6 +141,8 @@ def open_desc(session, rnd, g):
         args = row["args"]
         s = d.status[i]
         s.type = 1
+        if args[1] in getattr(session.config, "once_per_turn", ()):
+            d.once_per_turn |= 1 << i
         try:
             s.sid = rnd.ctx.sid(args[1]) if args[1] else -1
         except L.Unsupported as exc:
@@ -297,12 +297,8 @@ def _plain(v):
 class _Round:
     """A round's compiled description, shared by a session and all its clones."""
 
-    def __init__(self, session):
-        from GakumasCLI.native.diffrun import python_only_cards
+    def __init__(self, session, *, master_rows_only=False):
         nat = _lib()
-        why = python_only_cards(session)
-        if why:
-            raise NativeUnsupported("python_only_card", why)
         masters = _LIB["masters"]
         key = id(session.master)
         hit = masters.get(key)
@@ -317,8 +313,9 @@ class _Round:
             self.rd, self._mask = nat.MC.compile_round(session, self.index, len(self.strings))
         except (ValueError, KeyError, L.Unsupported) as exc:
             raise NativeUnsupported("compile", f"{type(exc).__name__}: {str(exc)[:160]}") from None
-        self.ctx = L.Ctx(self.strings, round_seed=int(session.config.seed), master=session.master)
-        self.rm = P.session_refmap(session, master_refmap(session.master))
+        self.ctx = L.Ctx(self.strings, round_seed=int(session.config.seed), master=session.master, index=self.index)
+        base = master_refmap(session.master)
+        self.rm = base if master_rows_only else P.session_refmap(session, base)
         self.lib = nat.lib
         if not COST_TYPE_NAMES:
             for row in session.master.cards.values():

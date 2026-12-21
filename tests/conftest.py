@@ -7,6 +7,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if not (ROOT / "GakumasCLI").is_dir():
+    # without the exported tree beside this folder there is nothing to test
+    collect_ignore_glob = ["test_*.py"]
 for path in (ROOT, ROOT / "GKMSUINet"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))

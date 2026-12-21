@@ -1,5 +1,5 @@
 {
- "note": "the enum numbers and fields the exam core was built against; extend only in the commit that implements the new content (scenario/plan_support.py). シンクロ -- plan 5, category 4 (Derive), plan4GroupType 1-4, move position 8 (Remove), search positions 16 / 17, plan4GroupTypes, fusionCountMin / Max, isFusionTopOnly, phases 60-62, effects 220-231 and 233-237 (core_synchro_base.h); not 232, 238, 240-245, field status 59, produceCardPickFusionType, produceExamPickFusionExchangeType",
+ "note": "the enum numbers and fields the exam core was built against; extend only in the commit that implements the new content (scenario/plan_support.py). シンクロ -- plan 5, category 4 (Derive), plan4GroupType 1-4, move position 8 (Remove), search positions 16 / 17, plan4GroupTypes, fusionCountMin / Max, isFusionTopOnly, phases 60-62, effects 220-231 and 233-237 (core_synchro_base.h); not 232, 238, 240-245, field status 59, produceCardPickFusionType, produceExamPickFusionExchangeType. The 2026-12-11 client -- effects 239, 246-250 and 252, field statuses 60-63; not 251 (ExamForceEnd: where the client reads its flag is not located)",
  "enums": {
   "cards": {
    "category": [
@@ -303,7 +303,14 @@
     234,
     235,
     236,
-    237
+    237,
+    239,
+    246,
+    247,
+    248,
+    249,
+    250,
+    252
    ],
    "movePositionType": [
     1,
@@ -691,7 +698,11 @@
     55,
     56,
     57,
-    58
+    58,
+    60,
+    61,
+    62,
+    63
    ],
    "lessonType": [
     3,

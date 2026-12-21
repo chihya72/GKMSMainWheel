@@ -46,7 +46,7 @@ class LinkRow(C.Structure):
 
 class CardRow(C.Structure):
     _fields_ = [("id", I32), ("upg", I32), ("category", I32), ("rarity", I32), ("plan", I32),
-                ("cost_type", I32), ("cost_value", I64), ("has_cost_value", I32),
+                ("cost_type", I32), ("cost_value", I64), ("has_cost_value", I32), ("end_turn_lost", I32),
                 ("stamina", I64), ("has_stamina", I32), ("force", I64), ("has_force", I32),
                 ("eg_off", I32), ("n_eg", I32), ("tag", I32), ("link_off", I32), ("n_link", I32),
                 ("move_pos", I32), ("play_trigger", I32), ("status_enchant", I32), ("is_initial", I32),
@@ -137,7 +137,7 @@ class MasterDesc(C.Structure):
         ("pools", C.POINTER(PoolRow)), ("n_pools", I32),
         ("drinks", C.POINTER(DrinkRow)), ("n_drinks", I32),
         ("pool32", C.POINTER(I32)), ("n_pool32", I32),
-        ("pool64", C.POINTER(I64)), ("n_pool64", I32),
+        ("pool64", C.POINTER(I64)), ("n_pool64", I32), ("es_fix_deck_random", I32),
         ("by_sid", C.POINTER(I32)),
         ("es_param_buff_permil", I64), ("es_param_buff_multiple_per_turn_permil", I64),
         ("es_sc_add_permil", I64), ("es_sc_add_down_permil", I64), ("es_sc_down_permil", I64),
@@ -180,6 +180,7 @@ class RoundDesc(C.Structure):
         ("n_research_cards", I32), ("research_cards", C.POINTER(I32)),
         ("has_cfg_pt", I32), ("n_cfg_turn_pt", I32), ("cfg_pt", I64), ("cfg_turn_pt", I64 * 40),
         ("synchro", I32),
+        ("keep_full_hand_order", I32),
     ]
 
 
@@ -422,6 +423,8 @@ def compile_master(master, strings):
         r.play_trigger = cp.sid(c.get("playProduceExamTriggerId")) if "playProduceExamTriggerId" in c else -1
         r.status_enchant = cp.sid(c.get("produceCardStatusEnchantId")) if "produceCardStatusEnchantId" in c else -1
         r.is_initial = int(bool(c.get("isInitial")))
+        r.end_turn_lost = int(bool(c.get("isEndTurnLost")) and
+                              master.exam_setting.get("id") == "p_exam_setting-refine_global")
         r.move_trigger = _num(c.get("moveEffectTriggerType")) if c.get("moveEffectTriggerType") is not None else -1
         r.mv_off, r.n_mv = cp.l32([cp.sid(x) for x in c.get("moveProduceExamEffectIds") or ()])
         r.p4_group = _num(c.get("plan4GroupType")) or 0 if c.get("plan4GroupType") else 0
@@ -535,6 +538,7 @@ def compile_master(master, strings):
     md.es_sc_down_permil = int(es.get("examStaminaConsumptionDownPermil") or 0)
     md.es_sc_down_add_permil = int(es.get("examStaminaConsumptionDownAddPermil") or 0)
     md.es_turn_end_recovery = int(es.get("examTurnEndRecoveryStamina", 2))
+    md.es_fix_deck_random = int(bool(es.get("fixMoveCardDeckRandomPositionEnable")))
     md.es_gimmick_param_debuff_permil = int(es.get("examGimmickParameterDebuffPermil") or 0)
     md.es_block_add_down_permil = int(es.get("examBlockAddDownPermil", 667))
     md.es_conc_penetrate_reduce2 = int(es.get("examConcentrationStaminaPenetrateReduce2") or 0)
@@ -677,6 +681,7 @@ def compile_round(session, strings_index, n_strings):
     pol = getattr(deck, "select_policy", None)
     r.select_greedy = int(getattr(pol, "rule_name", None) == "greedy_select_policy")
     r.synchro = int(_synchro_round(session))
+    r.keep_full_hand_order = int(bool(getattr(cfg, "keep_full_hand_order", False)))
     if deck.recycle_order != "insertion":
         raise ValueError("round: recycle_order")
     return r, mask

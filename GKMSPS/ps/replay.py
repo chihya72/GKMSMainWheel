@@ -24,13 +24,20 @@ def code_commit():
 def record(sim, hashes=None):
     s = sim.s
     hashes = sim.trace if hashes is None else hashes
-    return {"format": FORMAT, "ruleset": ruleset(), "code": code_commit(), "formation": s["formation"],
-            "timestamp_ms": s["document"]["timestamp_ms"], "root": s["root"] if s["fixed_root"] else None,
-            "engine": s.get("engine", False), "selection_memory": s.get("selection_memory"),
-            "actions": list(s["actions"]), "hashes": list(hashes)}
+    rep = {"format": FORMAT, "ruleset": s["document"].get("ruleset") or ruleset(), "code": code_commit(), "formation": s["formation"],
+           "timestamp_ms": s["document"]["timestamp_ms"], "root": s["root"] if s["fixed_root"] else None,
+           "engine": s.get("engine", False), "selection_memory": s.get("selection_memory"),
+           "actions": list(s["actions"]), "hashes": list(hashes)}
+    if s.get("fork_initial"):
+        rep["fork_initial"] = s["fork_initial"]
+    return rep
 
 
 def start(rep):
+    if rep.get("fork_initial") and rep["fork_initial"].get("state"):
+        sim = Sim.from_json(json.dumps(rep["fork_initial"]["state"], ensure_ascii=False))
+        sim.s["fork_initial"] = rep["fork_initial"]
+        return sim
     if rep.get("selection_memory"):
         return Sim.honsen(rep["selection_memory"], timestamp_ms=rep["timestamp_ms"], root=rep.get("root"),
                           engine=rep.get("engine", False))
