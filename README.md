@@ -68,12 +68,6 @@ pip install pytest
 python -m pytest -q tests
 ```
 
-## 联系 / 連絡 / Contact
-
-- 假如任何朋友有技术上的问题，或者想和我讨论，欢迎给我发邮件：yuzeis0913@163.com
-- 技術的なご質問がある方や、私と議論したい方は、お気軽に yuzeis0913@163.com までメールをお送りください。
-- If you have any technical questions or would like to discuss anything with me, you are welcome to email me at yuzeis0913@163.com.
-
 ## 许可证
 
 [AGPL-3.0-or-later](LICENSE)
