@@ -251,6 +251,8 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
             int m = 0;
             for (int j = 0; j < len; j++) if (idx[j] >= 0 && idx[j] < nf) out[m++] = f[idx[j]];
             if (m != len) return 0;
+            if (c->blog) bind_select(c, e, e->has_pick_min ? e->pick_min : 0,
+                                     e->has_pick_max ? e->pick_max : 0, f, nf, out, m);
             return m;
         }
         int rank_req = c->sel_pick; c->sel_pick = 0;
@@ -275,6 +277,7 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
             if (rank_req > 0 && m == 1 && nf > 1) {
                 int rank = rank_req - 1; if (rank >= nf) rank = nf - 1;
                 out[0] = f[fpos[rank]]; c->sel_taken = fpos[rank] + 1;
+                if (c->blog) bind_select(c, e, pmin, pmax, f, nf, out, 1);
                 return 1;
             }
             for (int i = 1; i < m; i++) {

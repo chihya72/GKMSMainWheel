@@ -409,7 +409,7 @@ GK_FN int64_t rng_signed_key(Core *c) {
 // ---------------------------------------------------------------------------
 // master access
 // ---------------------------------------------------------------------------
-#define BY(c, k, sid) ((sid) < 0 ? -1 : (c)->M->by_sid[(k) * (c)->M->n_strings + (sid)])
+#define BY(c, k, sid) ((sid) < 0 || (sid) >= (c)->M->n_strings ? -1 : (c)->M->by_sid[(k) * (c)->M->n_strings + (sid)])
 GK_FN const int64_t *P64(const Core *c, int32_t off) { return c->M->pool64 + off; }
 GK_FN const int32_t *P32(const Core *c, int32_t off) { return c->M->pool32 + off; }
 GK_FN const TriggerRow *trig_row(const Core *c, int32_t sid) { int32_t i = BY(c, 1, sid); return i < 0 ? 0 : &c->M->triggers[i]; }

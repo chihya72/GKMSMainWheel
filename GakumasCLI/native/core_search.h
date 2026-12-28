@@ -84,6 +84,10 @@ struct SearchParams {
     double deadline;
     int32_t lesson_stamina;
     int32_t pick_variants;
+#ifdef GKMS_LOCALIFY_PLUGIN
+    // The desktop ctypes binding uses the original SearchParams layout.
+    int32_t skip_failed_greedy;
+#endif
 };
 
 #define S_MAXA 16
@@ -270,7 +274,8 @@ GK_FN int choices(Search *s, Core *c, int biased, uint16_t *acts, TraceStep *ts)
                 acts[m++] = acode(4, ((kind == 2) << 7) | (idx << 3) | rank);
         }
     }
-    if (s->P->pick_variants > 0 && !s->rules && !select_search && held_select_trigger(c)) {
+    // Expand *only* already-filtered plays. Do not reintroduce a forbidden drink.
+    if (s->P->pick_variants > 0 && (!select_search || s->rules) && held_select_trigger(c)) {
         int hand = zlen(c, Z_HAND), m0 = m;
         int ranks = s->P->pick_variants < 7 ? s->P->pick_variants : 7;
         if (ranks > hand - 2) ranks = hand - 2;
@@ -489,7 +494,10 @@ GK_FN int playout(Search *s, const double *pol, int greedy) {
         } else if (kind == 4) {
             int isplay = idx >> 7, aidx = (idx >> 3) & 15;
             c->sel_pick = (idx & 7) + 1; c->sel_taken = 0;
+            int64_t tb = 0, lb = 0;
+            if (s->rules) rt_taken(s->rules, &s->rs, c, isplay ? 2 : 0, aidx, &tb, &lb);
             rc = session_step(c, isplay ? 0 : 1, aidx);
+            if (rc == 0 && s->rules) rt_after(s->rules, &s->rs, c, tb, lb);
             taken = acode(isplay ? 2 : 0, aidx);
             if (c->sel_taken > 0 && c->sel_taken <= 240) taken = acode(8 + c->sel_taken - 1, (isplay << 7) | aidx);
             else if (c->sel_taken > 240) { s->failed = 2; return 0; }
@@ -596,7 +604,11 @@ GK_FN void policy_search_native(Search *s) {
     memset(s->top, 0, sizeof(s->top));
     double *zero = s->zero, *top = s->top, *tmp = s->top_tmp;
     Completion *result = &s->top_result;
+#ifdef GKMS_LOCALIFY_PLUGIN
+    if (!s->P->skip_failed_greedy) playout(s, zero, 1);
+#else
     playout(s, zero, 1);
+#endif
     while (!s->failed && !s->root->g.s_finished && !stopped(s)) {
         if (s->P->variant == 0) { playout(s, zero, 0); continue; }
         R->top_level_calls++;
