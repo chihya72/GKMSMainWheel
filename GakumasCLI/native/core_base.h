@@ -140,6 +140,9 @@ struct BindEvent { int32_t kind, ref, upgrade, stance; int64_t turn, score, stam
 struct BindSource { int32_t kind, source, settled, pad; int64_t value; };
 struct BindSelect {
     int32_t effect, search; int64_t pick_min, pick_max;
+#ifdef GKMS_LOCALIFY_PLUGIN
+    CardNo source; // The playing instance at this prompt, including a forced inner play.
+#endif
     int32_t n_cand, n_picked; CardNo cand[GK_BIND_CANDS]; CardNo picked[GK_BIND_CANDS];
 };
 // The binding sets a buffer on the followed session only.
@@ -173,6 +176,12 @@ struct Core {
     uint64_t phase_candidates[64];
     int32_t tes_row[GKMS_MAX_TES];
     SlotMask resolved_valid;
+    SlotMask played_slots;  // ExamCardData.PlayCount > 0, per instance, outside the portable state.
+    int64_t missing_consumption_turn;
+    int32_t lesson_step_type; // From ExamParameterModel, only for lesson-like sequences.
+    int32_t battle_cap;
+    uint32_t reserved_drinks; // Search policy, never serialized into the game state.
+    const uint8_t *pool_blocked; // Position-owned, indexed by master string ID.
     ResolveKey resolved_keys[GKMS_MAX_CARDS];
     const uint64_t *phase_masks;
     int16_t grow_reg_at[GKMS_MAX_CARDS];
@@ -454,6 +463,13 @@ GK_FN int zlen(const Core *c, int z) { return c->g.zone_n[z]; }
 GK_FN int zget(const Core *c, int z, int i) { return c->g.zone[z][i]; }
 GK_FN int zpop(Core *c, int z, int i) {
     int s = c->g.zone[z][i];
+    // A notification belongs to one stay in Lost. A replay can remove and
+    // return this same instance before the outer play finishes.
+    if (z == Z_LOST) {
+        const uint64_t keep = ~(uint64_t(1) << (s & 63));
+        c->lost_told.word[s >> 6] &= keep;
+        c->lost_by_enchant.word[s >> 6] &= keep;
+    }
     for (int j = i; j + 1 < c->g.zone_n[z]; j++) c->g.zone[z][j] = c->g.zone[z][j + 1];
     c->g.zone_n[z]--;
     return s;
@@ -494,10 +510,12 @@ GK_FN int resolve_grow(Core *c, const CardRow *row, Resolved *r, int32_t gid) {
     if (gidx < 0) { UNSUP(c, gid); return 0; }
     const GrowRow *g = &c->M->grows[gidx];
     int t = g->type, sign = 0, tgt;
-    if (t == 1) r->lesson_add += g->value;
+    if (t == 1 || t == 2) r->lesson_add += t == 1 ? g->value : -g->value;
     else if (t == 12) r->cost_reduce += g->value;
     else if (t == 49) r->cost_fpp_add += g->value;
-    else if (t == 3) r->lesson_count_add += g->value;
+    else if (t == 3 || t == 4) r->lesson_count_add += t == 3 ? g->value : -g->value;
+    else if (t == 6 || t == 8)
+        res_add(&r->n_va, r->va_t, r->va_v, grow_to_effect_type(t - 1), -g->value, c);
     else if (t == 13) r->cost_add += g->value;
     else if (t == 32) {
         if (r->n_play >= MAX_PLAY) { UNSUP(c, t); return 0; }

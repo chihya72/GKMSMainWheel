@@ -346,7 +346,7 @@ GK_API int gk_search_result_size(void) { return (int)sizeof(SearchResult); }
 GK_API int gk_search_params_size(void) { return (int)sizeof(SearchParams); }
 GK_API int gk_prior_table_size(void) { return (int)sizeof(PriorTable); }
 GK_API int gk_policy_search(const void *root, const SearchParams *P, const PriorTable *prior, SearchResult *out) {
-    Search *s = (Search *)malloc(sizeof(Search));
+    Search *s = (Search *)calloc(1, sizeof(Search));
     if (!s) return -1;
     memset(out, 0, sizeof(SearchResult));
     s->root = (const Core *)root; s->P = P; s->prior = (prior && prior->has_prior) ? prior : 0; s->res = out;
@@ -362,7 +362,7 @@ GK_API int gk_rule_table_size(void) { return (int)sizeof(RuleTable); }
 // gk_policy_search with rules; rules NULL or n == 0 is gk_policy_search.
 GK_API int gk_policy_search_rules(const void *root, const SearchParams *P, const PriorTable *prior,
                                   const RuleTable *rules, SearchResult *out) {
-    Search *s = (Search *)malloc(sizeof(Search));
+    Search *s = (Search *)calloc(1, sizeof(Search));
     if (!s) return -1;
     memset(out, 0, sizeof(SearchResult));
     s->root = (const Core *)root; s->P = P; s->prior = (prior && prior->has_prior) ? prior : 0; s->res = out;

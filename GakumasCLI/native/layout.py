@@ -114,6 +114,7 @@ class TES(C.Structure):
         ("skip_play_count_once", C.c_uint8),
         ("skip_card_played_once", C.c_uint8),
         ("has_interval44", C.c_uint8),
+        ("is_encore", C.c_uint8),
         ("interval44_count", C.c_int64),
         ("interval53_count", C.c_int64),
         ("interval52_count", C.c_int64),
@@ -928,7 +929,7 @@ def pack(decoded, ctx: Ctx) -> GkmsState:
     s.n_tes = len(tes)
     allowed = {"enchant_id", "origin", "trigger", "effect_ids", "remaining_turns", "interval44_count",
                "interval53_count", "interval52_count", "interval22_origin", "status_change_fired_turn",
-               "owner_card"} | set(TES_INT) | set(TES_BOOL)
+               "owner_card", "is_encore"} | set(TES_INT) | set(TES_BOOL)
     for i, t in enumerate(tes):
         t = _rec(t, "tes")
         if set(t) - allowed:
@@ -950,6 +951,7 @@ def pack(decoded, ctx: Ctx) -> GkmsState:
         for k in TES_BOOL:
             setattr(d, k, _bool(t[k], k))
         d.remaining_turns = _opt(t["remaining_turns"])
+        d.is_encore = _bool(t.get("is_encore", False), "is_encore")
         if "interval44_count" in t:
             d.has_interval44, d.interval44_count = 1, _int(t["interval44_count"], "i44")
         d.interval53_count = _int(t.get("interval53_count", 0), "i53")
@@ -1194,6 +1196,8 @@ def unpack(g: GkmsState, ctx: Ctx):
              ("remaining_turns", _unopt(t.remaining_turns))]
         r += [(k, int(getattr(t, k))) for k in TES_INT]
         r += [(k, bool(getattr(t, k))) for k in TES_BOOL]
+        if t.is_encore:
+            r.append(("is_encore", True))
         if t.has_interval44:
             r.append(("interval44_count", int(t.interval44_count)))
         if t.interval53_count:

@@ -176,6 +176,10 @@ GK_BIND void bind_select(Core *c, const Eff *e, int64_t pmin, int64_t pmax, cons
     if (b->n_selects >= GK_BIND_SELECTS || nf > GK_BIND_CANDS) { b->overflow = 1; return; }
     BindSelect *x = &b->selects[b->n_selects++];
     x->effect = e->id; x->search = e->search; x->pick_min = pmin; x->pick_max = pmax;
+#ifdef GKMS_LOCALIFY_PLUGIN
+    const auto source = ST(c)->playing_card;
+    x->source = source >= 0 && source < c->g.n_cards ? c->g.cards[source].number : CardNo{};
+#endif
     x->n_cand = nf; x->n_picked = m;
     for (int i = 0; i < nf; i++) x->cand[i] = c->g.cards[f[i].slot].number;
     for (int i = 0; i < m; i++) x->picked[i] = c->g.cards[out[i].slot].number;
@@ -191,6 +195,28 @@ GK_FN void select_queue_pop(SelectQueue *q) {
 
 GK_FN int search_count(Core *c, int32_t sid);
 
+// GetForcePlaySearchCardList excludes cards that would force another search.
+// Check the resolved effects, including growth and customization, before a
+// random order, limit or selection can consume a candidate.
+GK_FN int is_force_play_effect(int type) { return type == 24 || type == 187; }
+template<typename PlayLink>
+GK_FN int has_force_play_effect(const Core *c, const PlayLink *links, int count) {
+    for (int i = 0; i < count; i++) {
+        const Eff *effect = eff_ptr(c, links[i].effect);
+        if (effect && is_force_play_effect(effect->type)) return 1;
+    }
+    return 0;
+}
+GK_FN int force_play_candidate(const Core *c, int slot) {
+    const int top = sy_top(c, slot);
+    if (has_force_play_effect(c, c->res[top].play, c->res[top].n_play)) return 0;
+    for (int i = 0; i < zlen(c, Z_FUSED); ++i) {
+        const int member = zget(c, Z_FUSED, i);
+        if (sy_top(c, member) == top && has_force_play_effect(c, c->res[member].play, c->res[member].n_play)) return 0;
+    }
+    return 1;
+}
+
 // effects.py get_search_card_list.
 GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out, int upg_only = 0) {
     const SearchRow *s = search_row(c, e->search);
@@ -200,7 +226,11 @@ GK_HEAVY int get_search_card_list(Core *c, const Eff *e, int playing, SRow *out,
     int nraw = source_cards(c, s->pos, playing, raw);
     if (c->unsup) return 0;
     SRow f[MAX_ROWS]; int nf = 0;
-    for (int i = 0; i < nraw; i++) if (matches_search(c, raw[i].slot, s)) f[nf++] = raw[i];
+    const int force_search = is_force_play_effect(e->type) && !s->is_self;
+    for (int i = 0; i < nraw; i++) {
+        const int slot = raw[i].slot;
+        if (matches_search(c, slot, s) && (!force_search || force_play_candidate(c, slot))) f[nf++] = raw[i];
+    }
     if (s->order_type == 2) {
         for (int i = 0; i < nf / 2; i++) { SRow t = f[i]; f[i] = f[nf - 1 - i]; f[nf - 1 - i] = t; }
     } else if (s->order_type == 3) {
@@ -439,6 +469,23 @@ GK_HEAVY void apply_card_duplicate(Core *c, const Eff *e) {
         dst->number = number; dst->guid = guid;
         dst->n_support_upgrade_ids = 0;
         dst->type9_moved = -1;
+        // A legacy snapshot can lack the holder's own counter. Preserve its
+        // phase-35 estimate when copying, without seeding a phase-23 holder.
+        if (!src->number.g && !src->has_stance_count_base) {
+            int sid = src->has_card_status_enchant ? src->card_status_enchant : c->res[sel[i].slot].status_enchant;
+            for (int j = 0; sid >= 0 && j < c->M->n_card_enchants; ++j) {
+                const CardEnchantRow *spec = &c->M->card_enchants[j];
+                if (spec->id != sid) continue;
+                const TriggerRow *t = trig_row(c, spec->trigger);
+                if (t && trig_has_phase(c, t, 35)) {
+                    dst->has_stance_count_base = 1;
+                    dst->stance_count_base = 2 * ST(c)->direct_stance_change_count;
+                }
+                break;
+            }
+        }
+        // new_card resolved a blank instance before it inherited the grows.
+        if (dst->n_grows) c->resolved_valid.word[s >> 6] &= ~(uint64_t(1) << (s & 63));
         refresh_card(c, s);
         zappend(c, Z_DECK, s);
     }
@@ -484,16 +531,23 @@ GK_HEAVY void apply_card_create_search(Core *c, const Eff *e, int16_t *made, int
         int32_t cid = (int32_t)ent[0]; int64_t ratio = ent[1], upg = ent[2];
         const CardRow *row = card_row(c, cid, (int32_t)upg);
         if (!row) UNSUP_RET(c, cid, );
+        // Pool cards have no instance or customizations until after selection.
+        if (is_force_play_effect(e->type) && row->n_link &&
+            has_force_play_effect(c, c->M->links + row->link_off, row->n_link)) continue;
         if (!(row->plan == 1 || row->plan == ST(c)->plan_type)) {
             int research = 0;
             for (int q = 0; q < c->R->n_research_cards && !research; q++) research = c->R->research_cards[q] == cid;
             if (!research) continue;
         }
+        // GetSearchCardListImpl checks exclusions even after a cross-plan grant.
+        if (c->pool_blocked && c->pool_blocked[cid]) continue;
         for (int64_t r = 0; r < ratio; r++) {
             if (nc >= MAXC) UNSUP_RET(c, nc, );
             cand[nc].card = cid; cand[nc].upg = upg; nc++;
         }
     }
+    // PickCardPositionListImpl returns an empty list before rolling a count.
+    if (!nc) return;
     int shortage = e->pick_count_type == 2 && e->pick_ref >= 0;
     int held = 0;
     if (shortage) {

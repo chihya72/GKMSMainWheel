@@ -185,6 +185,11 @@ GK_OUTLINE int field_status_one(Core *c, int64_t st, int64_t v, int neg, int32_t
         int live = 0;
         for (int i = 0; i < S->n_tes; ++i) {
             const TES *te = &S->tes[i];
+            // EnchantCountUp excludes encore and one-shot turn timers, even
+            // when a timer with a master predicate is stored as a TES.
+            if (te->is_encore) continue;
+            const auto *trigger = trig_row(c, te->trigger);
+            if (trigger && (trig_has_phase(c, trigger, 21) || trig_has_phase(c, trigger, 42))) continue;
             if (!te->remaining_turns || (te->limit_count >= 0 && te->spent_total >= te->limit_count)) continue;
             bool equipment = false;
             for (int j = 0; j < S->trigger_effect_limits.n; ++j)
@@ -211,15 +216,26 @@ GK_OUTLINE int field_status_one(Core *c, int64_t st, int64_t v, int neg, int32_t
     return neg ? !ok : ok;
 }
 
+// Some tables preserve empty positions before a search, while older
+// compact lists contain only the search IDs. Ignore trailing omissions.
+GK_FN int32_t predicate_search_id(const Core *c, const TriggerRow *t, int field, int ordinal) {
+    const int32_t *ids = P32(c, t->fss_off);
+    if (field != ordinal) {
+        for (int i = 0; i < field && i < t->n_fss; ++i)
+            if (ids[i] < 0 || ids[i] == c->M->sid_empty)
+                return field < t->n_fss ? ids[field] : -1;
+    }
+    return ordinal < t->n_fss ? ids[ordinal] : -1;
+}
+
 // exam.py _field_statuses_hold: every master field status of a trigger on the live state; NOT (fieldStatusCheckTypes
 // 1) applies to every type; an unknown type stops.
 GK_OUTLINE int field_statuses_hold(Core *c, const TriggerRow *t, const Snap *s = 0) {
     const int64_t *types = P64(c, t->fst_off), *vals = P64(c, t->fsv_off), *chk = P64(c, t->fsc_off);
-    const int32_t *sids = P32(c, t->fss_off);
     int next_search = 0;
     for (int i = 0; i < t->n_fst; i++) {
         int32_t search = -1;
-        if (types[i] == 51) { search = next_search < t->n_fss ? sids[next_search] : -1; next_search++; }
+        if (types[i] == 51) search = predicate_search_id(c, t, i, next_search++);
         int r = field_status_one(c, types[i], i < t->n_fsv ? vals[i] : 0, i < t->n_fsc && chk[i] == 1, search, s, -1);
         if (c->unsup) return 0;
         if (r == FS_UNKNOWN) UNSUP_RET(c, types[i], 0);
@@ -238,12 +254,10 @@ GK_OUTLINE void snap_card_searches(Core *c, Snap *s, const Resolved *r) {
         const TriggerRow *t = trig_row(c, trig);
         if (!t) continue;
         const int64_t *types = P64(c, t->fst_off);
-        const int32_t *sids = P32(c, t->fss_off);
         int next_search = 0;
         for (int j = 0; j < t->n_fst; j++) {
             if (types[j] != 51) continue;
-            int32_t sid = next_search < t->n_fss ? sids[next_search] : -1;
-            next_search++;
+            int32_t sid = predicate_search_id(c, t, j, next_search++);
             if (sid < 0 || !search_row(c, sid)) continue;
             int k = 0;
             while (k < s->n_sc && s->sc_id[k] != sid) k++;
@@ -260,11 +274,10 @@ GK_OUTLINE int field_status_ok(Core *c, const TriggerRow *t, const Snap *snapsho
     const Snap *s = (snapshot && snapshot->valid) ? snapshot : (c->play_start.valid ? &c->play_start : 0);
     if (!s) return -1;
     const int64_t *types = P64(c, t->fst_off), *vals = P64(c, t->fsv_off), *chk = P64(c, t->fsc_off);
-    const int32_t *sids = P32(c, t->fss_off);
     int next_search = 0;
     for (int i = 0; i < t->n_fst; i++) {
         int32_t search = -1;
-        if (types[i] == 51) { search = next_search < t->n_fss ? sids[next_search] : -1; next_search++; }
+        if (types[i] == 51) search = predicate_search_id(c, t, i, next_search++);
         int r = field_status_one(c, types[i], i < t->n_fsv ? vals[i] : 0, i < t->n_fsc && chk[i] == 1, search, s, -1);
         if (c->unsup) return 0;
         if (r == FS_UNKNOWN) return -1;
@@ -275,16 +288,31 @@ GK_OUTLINE int field_status_ok(Core *c, const TriggerRow *t, const Snap *snapsho
 
 GK_FN int card_matches_trigger_search(Core *c, const TriggerRow *t, const CardView *pc);
 
+// ExamExtensions.IsEffectTriggerLessonAndStatusValid and IsValid in 3.7.3.
+// Exam battles match the current parameter. A lesson matches the original
+// lesson step. The hard-lesson clear override applies only to Vo/Da/Vi.
+GK_FN int matches_lesson_type(const Core *c, int lesson) {
+    const auto *s = &c->g.st;
+    const int step = c->lesson_step_type;
+    if (lesson == 3)
+        return step == 2 || step == 5 || step == 8 || step == 30 || step == 32 || step == 34;
+    if (lesson < 5 || lesson > 7) return 0;
+    if (s->has_oikomi_threshold && s->score >= s->oikomi_threshold) return 1;
+    if (!step) return s->current_parameter_type == lesson - 4;
+    if (step >= 1 && step <= 9) return 5 + (step - 1) / 3 == lesson;
+    if (step >= 19 && step <= 24) return 5 + (step - 19) / 2 == lesson;
+    if (step >= 29 && step <= 34) return 5 + (step - 29) / 2 == lesson;
+    if (step >= 35 && step <= 46) return 5 + (step - 35) / 4 == lesson;
+    return 0;
+}
+
 // exam.py _trigger_condition_matches
 GK_FN int trigger_condition_matches(Core *c, const TriggerRow *t, const CardView *pc, int64_t phase_value,
                                     int phase, int64_t install_play_count) {
     ExamStateP *S = ST(c);
     const Snap *fs = ((phase == 2 || phase == 23 || phase == 25) && c->play_card.valid) ? &c->play_card : 0;
     if (t->n_fst && !field_statuses_hold(c, t, fs)) return 0;
-    if (t->lesson_type >= 0) {
-        int wanted = t->lesson_type == 5 ? 1 : t->lesson_type == 6 ? 2 : t->lesson_type == 7 ? 3 : 0;
-        if (!(S->has_oikomi_threshold && S->score >= S->oikomi_threshold) && (!wanted || S->current_parameter_type != wanted)) return 0;
-    }
+    if (t->lesson_type >= 0 && !matches_lesson_type(c, t->lesson_type)) return 0;
     if (!card_matches_trigger_search(c, t, pc)) return 0;
     if (phase == 59 && (!t->n_pval || P64(c, t->pval_off)[0] <= 0)) return 0;
     if (phase == 13 || phase == 34) {
@@ -308,8 +336,8 @@ GK_FN int trigger_condition_matches(Core *c, const TriggerRow *t, const CardView
             else {
                 int64_t origin = phase == 44 ? install_play_count : 0;
                 int64_t elapsed = phase_value - origin;
-                if (phase == 35) elapsed *= 2;
-                if (elapsed <= 0 || elapsed % pv0 != 0) return 0;
+                // Turn intervals use the status age, including zero on its installation turn.
+                if (elapsed < 0 || (!elapsed && phase != 22 && phase != 43) || elapsed % pv0 != 0) return 0;
             }
         }
     }
@@ -332,6 +360,14 @@ GK_FN void count_missions(Core *c, int phase, const CardView *pc, int64_t value)
     for (int i = 0; i < s->n_missions; ++i) {
         const TriggerRow *t = trig_row(c, s->mission_trigger[i]);
         if (!t) UNSUP_RET(c, s->mission_trigger[i], );
+        // Preserve earned progress when the snapshot lacks the turn total.
+        // Only this turn's consumption predicates are unverifiable.
+        if (s->turn == c->missing_consumption_turn) {
+            int needs_total = 0;
+            for (int j = 0; j < t->n_fst; ++j)
+                if (P64(c, t->fst_off)[j] == 60) { needs_total = 1; break; }
+            if (needs_total) continue;
+        }
         if (trig_has_phase(c, t, phase) && trigger_condition_matches(c, t, pc, value, phase, 0))
             ++s->mission_hits[i];
     }
@@ -386,7 +422,12 @@ GK_GUARD int select_triggers_body(Core *c, int phase, const CardView *pc, int64_
             ++ts->phase_count;
         }
         int64_t tpv = (phase == 23 || phase == 25 || phase == 59) ? ts->phase_count : phase_value;
-        if (phase == 22) tpv -= ts->interval22_origin;
+        // One increment per eligible status. Card enchants have a separate second increment.
+        if (phase == 35) {
+            if (t->n_fst && !field_statuses_hold(c, t)) { if (c->unsup) return 0; continue; }
+            tpv = ++ts->phase_count;
+        }
+        if (phase == 21 || phase == 22 || phase == 42 || phase == 43) tpv -= ts->interval22_origin;
         int64_t inst = ts->installed_play_count;
         if (phase == 44) { tpv = ts->has_interval44 ? ts->interval44_count : 0; inst = 0; }
         if (!trigger_condition_matches(c, t, pc, tpv, phase, inst)) continue;
@@ -413,9 +454,23 @@ GK_FN void map_set(StrIntMap *m, int32_t key, int64_t v, Core *c) {
 GK_FN int map_has(const StrIntMap *m, int32_t key) { for (int i = 0; i < m->n; i++) if (m->key[i] == key) return 1; return 0; }
 GK_FN int64_t map_get(const StrIntMap *m, int32_t key, int64_t dflt) { for (int i = 0; i < m->n; i++) if (m->key[i] == key) return m->val[i]; return dflt; }
 
-// exam.py run_trigger_effects
-GK_OUTLINE void run_triggers_body(Core *c, const int16_t *sel, int n, int phase, const CardView *pc, int64_t phase_value, int64_t permil) {
+// The client spends every selected enchant while building its command list.
+// Effects (including nested card plays) observe those charges as spent.
+GK_FN void spend_trigger_uses(Core *c, const int16_t *sel, int n) {
+    ExamStateP *s = ST(c);
+    for (int k = 0; k < n; ++k) {
+        TES *ts = &s->tes[sel[k]];
+        ++ts->spent_total;
+        ++ts->spent_in_turn;
+        if (map_has(&s->trigger_effect_limits, ts->enchant_id))
+            map_set(&s->trigger_effect_spent_totals, ts->enchant_id, ts->spent_total, c);
+    }
+}
+
+GK_OUTLINE void run_triggers_body(Core *c, const int16_t *sel, int n, int phase, const CardView *pc, int64_t phase_value, int64_t permil, int already_spent = 0) {
     ExamStateP *S = ST(c);
+    if (!already_spent) spend_trigger_uses(c, sel, n);
+    if (c->unsup) return;
     if (phase == 3) {
         for (int i = 0; i < S->n_tes; i++) {
             TES *ts = &S->tes[i];
@@ -427,7 +482,6 @@ GK_OUTLINE void run_triggers_body(Core *c, const int16_t *sel, int n, int phase,
     }
     for (int k = 0; k < n; k++) {
         int ti = sel[k];
-        int32_t enchant = S->tes[ti].enchant_id;
         int32_t outer_origin = c->install_origin;
         c->install_origin = S->tes[ti].origin;
         int g = gate_open(c, 0);
@@ -447,10 +501,6 @@ GK_OUTLINE void run_triggers_body(Core *c, const int16_t *sel, int n, int phase,
         c->indirect_depth -= 1;
         gate_close(c, g);
         c->install_origin = outer_origin;
-        S->tes[ti].spent_total += 1;
-        S->tes[ti].spent_in_turn += 1;
-        if (map_has(&S->trigger_effect_limits, enchant))
-            map_set(&S->trigger_effect_spent_totals, enchant, S->tes[ti].spent_total, c);
     }
 }
 
@@ -499,11 +549,8 @@ GK_FN void install_trigger(Core *c, int32_t enchant_id, int64_t limit_count, int
     ts->skip_card_played_once = (uint8_t)skip;
     ts->has_interval44 = 0;
     ts->owner_card = -1;
-    {
-        const TriggerRow *tr = trig_row(c, ts->trigger);
-        int64_t origin = S->_in_turn_start ? 0 : S->turn;
-        ts->interval22_origin = (origin && tr && trig_has_phase(c, tr, 22)) ? origin : 0;
-    }
+    // TurnCount starts at zero and advances when the exam enters the next turn.
+    ts->interval22_origin = S->turn;
     tes_index_append(c);
 }
 
@@ -1010,6 +1057,9 @@ GK_FN void release_stance(Core *c, int prev, int step, int to_full_power) {
 }
 // exam.py _dispatch_stance_phase
 GK_FN void stance_phase(Core *c, int new_type, int64_t step, int genre_changed) {
+    // Phases 37/38 require a direct effect. Passive changes still update
+    // the stance, level and counters, but cannot fire another stance proc.
+    if (c->indirect_depth) return;
     dispatch(c, new_type == GK_STANCE_CONCENTRATION ? 37 : 38, 0, (step & 0xff) | ((int64_t)(genre_changed != 0) << 8),
              ambient_permil(c));
 }
@@ -1079,9 +1129,18 @@ GK_FN void over_preservation(Core *c) {
     ExamStateP *S = ST(c);
     if (S->stance_lock_turns > 0) return;
     if (S->idol_status_type != GK_STANCE_FULL_POWER && S->idol_status_type != GK_STANCE_LEISURELY) {
-        if (S->idol_status_type != GK_STANCE_PRESERVATION) S->preservation_change_count += 1;
+        // Preservation and over-preservation belong to the same stance genre.
+        const int changed = S->idol_status_type != GK_STANCE_PRESERVATION;
         S->idol_status_type = GK_STANCE_LEISURELY; S->idol_status_step_count = 1;
-        if (!c->indirect_depth) S->direct_stance_change_count += 1;
+        if (!changed) return;
+        ++S->stance_change_count;
+        ++S->preservation_change_count;
+        if (c->indirect_depth) return;
+        ++S->direct_stance_change_count;
+        card_enchant_on_stance_change(c, GK_STANCE_PRESERVATION, 1);
+        if (c->unsup) return;
+        dispatch(c, 35, 0, S->direct_stance_change_count, ambient_permil(c));
+        if (!c->unsup) stance_phase(c, GK_STANCE_PRESERVATION, 3, 1);
     }
 }
 

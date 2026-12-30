@@ -7,8 +7,7 @@
 
 GK_FN void apply_card_create_id(Core *c, const Eff *e);
 GK_FN int64_t E_v1(const Eff *e) { return e->has_v1 ? e->v1 : 0; }
-// exam.py _apply_effect_body (84) -- stamina_consumption_add_fix layers are additive ``(value, until_turn)`` entries
-// and are independent of any tower layer id.
+// Integer layers keep their amount in the first component.
 GK_FN int64_t add_fix_sum(const TupleList *L) {
     int64_t s = 0;
     for (int i = 0; i < L->n; i++) {
@@ -172,13 +171,44 @@ struct DebuffItem { int64_t seq; int order; int kind; int row; };
 GK_FN int debuff_live(const ExamStateP *S, int64_t until) {
     return until != NONE && (until == -1 || S->turn <= until);
 }
-#define GK_MAX_DEBUFF_ITEMS (GKMS_MAX_LAYERS + 16)
+// The client counts separate status objects and removes the newest UID first.
+// The fourth component of existing V3 layer tuples carries that UID. Matching
+// durations that fold into an existing object retain its original position.
+GK_FN TupleList *debuff_layers(ExamStateP *s, int kind) {
+    if (kind == 155) return &s->lesson_parameter_multiple_down_layers;
+    if (kind == 84) return &s->stamina_consumption_add_fix_layers;
+    if (kind == 115) return &s->card_draw_down_layers;
+    return 0;
+}
+GK_FN void mark_debuff_layer(ExamStateP *s, TupleList *layers) {
+    const int row = layers->n - 1;
+    layers->len[row] = 4;
+    layers->v[row][3] = Num{++s->_debuff_seq, 0.0, 0};
+}
+// Three independent status lists, the search restrictions and scalar kinds.
+#define GK_MAX_DEBUFF_ITEMS (4 * GKMS_MAX_LAYERS + 16)
 GK_FN int collect_debuffs(Core *c, DebuffItem *items) {
     ExamStateP *S = ST(c);
     int n = 0;
     const int kinds[] = {18, 73, 107, 69, 84, 199, 86, 114, 106, 123, 141, 155, 105, 115, 78};
     for (int j = 0; j < (int)(sizeof(kinds) / sizeof(kinds[0])); j++) {
         int k = kinds[j], active = 0;
+        const TupleList *layers = debuff_layers(S, k);
+        if (layers && layers->n) {
+            for (int i = 0; i < layers->n; ++i) {
+                if (!timed_layer_live(c, layers, i, S->turn, k)) {
+                    if (c->unsup) return -1;
+                    continue;
+                }
+                if (items) {
+                    int64_t uid = layers->len[i] >= 4 ? layers->v[i][3].i
+                        : debuff_sequence(c, c->M->sid_debuff_kind[k]);
+                    items[n] = {uid, j * GKMS_MAX_LAYERS + i, k, i};
+                }
+                ++n;
+            }
+            continue;
+        }
         switch (k) {
         case 18: active = S->block_restriction || debuff_live(S, S->block_restriction_until_turn); break;
         case 73: active = S->block_add_down || S->block_add_down_restriction; break;
@@ -197,27 +227,27 @@ GK_FN int collect_debuffs(Core *c, DebuffItem *items) {
                 if (timed_layer_live(c, &S->lesson_debuff_layers, i, S->turn, k)) { active = 1; break; }
             break;
         }
-        case 115: {
-            for (int i = 0; i < S->card_draw_down_layers.n; i++)
-                if (timed_layer_live(c, &S->card_draw_down_layers, i, S->turn, k)) { active = 1; break; }
-            break;
-        }
+        case 115: break;
         case 78: active = panic_active(c); break;
         }
         if (c->unsup) return -1;
-        if (active && n < GK_MAX_DEBUFF_ITEMS) {
+        if (active) {
             int32_t key = (k >= 0 && k < 220) ? c->M->sid_debuff_kind[k] : -1;
-            items[n++] = { debuff_sequence(c, key), j, k, -1 };
+            if (items) items[n] = { debuff_sequence(c, key), j * GKMS_MAX_LAYERS, k, -1 };
+            ++n;
         }
     }
     for (int i = 0; i < S->play_card_limits.n; i++) {
         if (S->play_card_limits.len[i] < 2 || S->play_card_limits.v[i][0].tag != 0 || S->play_card_limits.v[i][1].tag != 0)
             UNSUP_RET(c, 148, -1);
         if (!timed_layer_live(c, &S->play_card_limits, i, S->turn, 148)) continue;
-        if (n < GK_MAX_DEBUFF_ITEMS)
-            items[n++] = { debuff_sequence(c, -(int32_t)S->play_card_limits.v[i][0].i - 2),
-                           (int)(sizeof(kinds) / sizeof(kinds[0])) + i, 1000, (int)S->play_card_limits.v[i][0].i };
+        if (items)
+            items[n] = { debuff_sequence(c, -(int32_t)S->play_card_limits.v[i][0].i - 2),
+                         (int)(sizeof(kinds) / sizeof(kinds[0])) * GKMS_MAX_LAYERS + i,
+                         1000, (int)S->play_card_limits.v[i][0].i };
+        ++n;
     }
+    if (!items) return n;
     for (int i = 1; i < n; i++) {
         DebuffItem x = items[i]; int j = i - 1;
         while (j >= 0 && (items[j].seq < x.seq || (items[j].seq == x.seq && items[j].order < x.order))) {
@@ -229,8 +259,73 @@ GK_FN int collect_debuffs(Core *c, DebuffItem *items) {
 }
 
 GK_FN int active_debuff_count(Core *c) {
+    return collect_debuffs(c, 0);
+}
+
+// A live status keeps its UID when extended. Once its last turn has passed,
+// the next application creates a new status and must sort ahead of older ones.
+// Compact only the ordering map, after the turn's status refresh. Never rewind
+// _debuff_seq or renumber the independent UIDs carried on timed layers.
+GK_FN void expire_debuff_sequences(Core *c) {
+    const ExamStateP *s = ST(c);
+    SmallStrIntMap *m = &ST(c)->debuff_since;
+    const int32_t *id = c->M->sid_debuff_kind;
+    int kept = 0;
+    for (int i = 0; i < m->n; ++i) {
+        const int32_t key = m->key[i];
+        if (key < -1) {
+            int j = 0;
+            while (j < s->play_card_limits.n && s->play_card_limits.v[j][0].i != -(int64_t)key - 2) ++j;
+            if (j == s->play_card_limits.n) continue;
+        } else if ((key == id[18] && !s->block_restriction) ||
+                   (key == id[69] && !s->stamina_consumption_add) ||
+                   (key == id[73] && !s->block_add_down) ||
+                   (key == id[78] && !panic_active(c)) ||
+                   (key == id[84] && !s->stamina_consumption_add_fix_layers.n) ||
+                   (key == id[86] && !s->stamina_recover_restriction) ||
+                   (key == id[105] && !s->lesson_debuff_layers.n) ||
+                   (key == id[106] && !s->gimmick_parameter_debuff) ||
+                   (key == id[114] && !s->slump) ||
+                   (key == id[115] && !s->card_draw_down_layers.n) ||
+                   (key == id[141] && s->stance_lock_turns <= 0) ||
+                   (key == id[155] && !s->lesson_parameter_multiple_down_layers.n) ||
+                   (key == id[199] && !s->buff_consumption_add)) continue;
+        if (kept != i) { m->key[kept] = key; m->val[kept] = m->val[i]; }
+        ++kept;
+    }
+    m->n = kept;
+}
+
+// Keep the ordered scratch list off the hot path for other effects and counts.
+GK_OUTLINE void recover_debuffs(Core *c, int64_t value) {
+    ExamStateP *S = ST(c);
     DebuffItem items[GK_MAX_DEBUFF_ITEMS];
-    return collect_debuffs(c, items);
+    const int n = collect_debuffs(c, items);
+    if (n < 0) return;
+    const int take = value < 1 || value >= n ? n : (int)value;
+    for (int i = 0; i < take; i++) {
+        const int kind = items[i].kind;
+        const int row = items[i].row;
+        if (kind == 1000) {
+            for (int j = S->play_card_limits.n - 1; j >= 0; j--)
+                if (S->play_card_limits.v[j][0].i == row) remove_timed_layer(&S->play_card_limits, j);
+            debuff_sequence_remove(c, -row - 2);
+        } else if (row >= 0) {
+            TupleList *layers = debuff_layers(S, kind);
+            remove_timed_layer(layers, row);
+            // Snapshot order need not be UID order. Keep later removals aligned.
+            for (int j = i + 1; j < take; ++j)
+                if (items[j].kind == kind && items[j].row > row) --items[j].row;
+            if (!layers->n) clear_debuff_status(c, kind);
+            else if (kind == 84) S->stamina_consumption_add_fix = add_fix_sum(layers);
+            else if (kind == 155) {
+                double sum = 0.0;
+                for (int j = 0; j < layers->n; ++j) sum += num_as_double(&layers->v[j][0]);
+                S->lesson_parameter_multiple_down = f32(sum);
+            }
+        } else clear_debuff_status(c, kind);
+        if (c->unsup) return;
+    }
 }
 
 // Effect 147's triggers run outside a play (turn start / end): unchanged
@@ -256,14 +351,20 @@ GK_FN void direct_draw(Core *c, int64_t count, int64_t permil) {
 }
 
 GK_OUTLINE SlotMask zone_mask(const Core *c, int k);
+// Immediate and deferred observers share the same entry. Mark it before
+// dispatch so nested effects cannot double-spend a move trigger.
+GK_FN int claim_lost_entry(Core *c, int slot) {
+    if (has_slot(c->lost_by_enchant, slot) || has_slot(c->lost_told, slot)) return 0;
+    mark_slot(c->lost_told, slot);
+    return 1;
+}
 // a card an effect moves to 除外 fires 「スキルカードが除外に移動した時」 (31) there, before the card's next effect; until rules 90 it
 // waited for the end of the play with every other move.
 GK_FN void tell_lost(Core *c, SlotMask before, int64_t permil) {
     if (c->unsup || !c->phase_candidates[31]) return;
     SlotMask now = zone_mask(c, 2);
     for (int s = 0; s < c->g.n_cards; s++) {
-        if (!has_slot(now, s) || has_slot(before, s) || has_slot(c->lost_by_enchant, s)) continue;
-        mark_slot(c->lost_told, s);
+        if (!has_slot(now, s) || has_slot(before, s) || !claim_lost_entry(c, s)) continue;
         CardView pv; pv.slot = s;
         resolved_copy(&pv.r, refresh_card(c, s));
         dispatch(c, 31, &pv, 0, permil);
@@ -275,6 +376,30 @@ GK_FN void move_cards(Core *c, const Eff *e, int64_t permil) {
     SlotMask before = zone_mask(c, 2);
     apply_card_move(c, e);
     tell_lost(c, before, permil);
+}
+
+// A snapshot and a simulated effect must form the same queue. Matching
+// statuses stack by filter and cost, preserving first activation order.
+GK_FN int add_cost_change(ExamStateP *s, int32_t search, int64_t value, int64_t count) {
+    if (count <= 0) return 1;
+    int kept = 0, match = -1;
+    for (int i = 0; i < s->n_play_card_cost_changes; ++i) {
+        CostChange cc = s->play_card_cost_changes[i];
+        if (cc.remaining <= 0) continue;
+        if (cc.search_id == search && cc.value == value) match = kept;
+        s->play_card_cost_changes[kept++] = cc;
+    }
+    s->n_play_card_cost_changes = kept;
+    if (match >= 0) {
+        CostChange *cc = &s->play_card_cost_changes[match];
+        if (count > INT64_MAX - cc->remaining) return 0;
+        cc->remaining += count;
+        return 1;
+    }
+    if (kept >= GKMS_MAX_SMALL) return 0;
+    CostChange *cc = &s->play_card_cost_changes[s->n_play_card_cost_changes++];
+    cc->value = value; cc->remaining = count; cc->search_id = search;
+    return 1;
 }
 
 GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
@@ -305,6 +430,8 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
     case 120: {
         int64_t gained = ceil_f32(f32_div(f32((double)value * (double)S->lesson_buff), 1000.0));
         S->lesson_buff = imax(0, S->lesson_buff + gained);
+        // The proportional increase is fixed, but still reports an ExamLessonBuff change.
+        if (gained > 0) raise_direct_status_change(c, 10, gained);
         return;
     }
     case 13: {
@@ -428,9 +555,8 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
                 else if ((at = zfind(c, Z_DECK, made[i])) >= 0) zpop(c, Z_DECK, at);
             }
             for (int i = 0; i < nm; i++) {
-                if (t == 187) c->g.cards[made[i]].force_pays_cost = 1;
                 if (ST(c)->n_force >= GKMS_MAX_CARDS) UNSUP_RET(c, 0, );
-                ST(c)->force_has_resolved[ST(c)->n_force] = 1;
+                ST(c)->force_has_resolved[ST(c)->n_force] = t == 187 ? 3 : 1;
                 ST(c)->force[ST(c)->n_force++] = made[i];
             }
             return;
@@ -439,9 +565,9 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         int n = get_search_card_list(c, e, S->playing_card, sel);
         if (c->unsup) return;
         for (int i = 0; i < n; i++) {
-            if (t == 187) c->g.cards[sel[i].slot].force_pays_cost = 1;
             if (ST(c)->n_force >= GKMS_MAX_CARDS) UNSUP_RET(c, 0, );
-            ST(c)->force_has_resolved[ST(c)->n_force] = 1;
+            // The cost flag belongs to this command, even if the same card is queued twice.
+            ST(c)->force_has_resolved[ST(c)->n_force] = t == 187 ? 3 : 1;
             ST(c)->force[ST(c)->n_force++] = sel[i].slot;
         }
         return;
@@ -457,6 +583,8 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         if (S->n_tes) {
             if (S->playing_card < 0) UNSUP_RET(c, t, );
             S->tes[S->n_tes - 1].owner_card = S->playing_card;
+            S->tes[S->n_tes - 1].is_encore = 1;
+            mark_slot(c->played_slots, S->playing_card);
         }
         return;
     }
@@ -479,6 +607,24 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         return;
     }
     case 252: c->force_turn_end = 1; return;
+    case 118:
+    case 157: {
+        if (!e->has_v2) UNSUP_RET(c, t, );
+        int64_t matches = card_search_count(c, e->search);
+        if (c->unsup) return;
+        int64_t bonus = ceil_f32(f32_mul(f32_div((double)E_v2(e), 1000.0), (double)matches));
+        if (t == 157) {
+            if (value + bonus <= 0) return;
+            int64_t duration = add_parameter_buff_turns(c, value + bonus);
+            if (duration <= 0) return;
+            grant_parameter_buff_turns(c, duration);
+            raise_direct_status_change(c, 2, duration);
+            return;
+        }
+        value += bonus;
+        // Combine the base and search bonus before applying focus and multipliers once.
+        [[fallthrough]];
+    }
     case 1: {
         int64_t cnt = e->has_count ? e->count : 1;
         for (int64_t i = 0; i < cnt; i++) {
@@ -547,10 +693,7 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
     }
     case 28: recover_stamina(c, value); return;
     case 59: {
-        if (!e->has_count) UNSUP_RET(c, t, );
-        if (S->n_play_card_cost_changes >= GKMS_MAX_SMALL) UNSUP_RET(c, t, );
-        CostChange *cc = &S->play_card_cost_changes[S->n_play_card_cost_changes++];
-        cc->value = value; cc->remaining = e->count; cc->search_id = e->search;
+        if (!e->has_count || !add_cost_change(S, e->search, value, e->count)) UNSUP_RET(c, t, );
         return;
     }
     case 22: {
@@ -829,6 +972,7 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         memset(L->v[L->n], 0, sizeof(L->v[L->n]));
         L->len[L->n] = 2; L->v[L->n][0].tag = 0; L->v[L->n][0].i = value;
         L->v[L->n][1].tag = 0; L->v[L->n][1].i = until; L->n++;
+        mark_debuff_layer(S, L);
         return;
     }
     case 113: {
@@ -874,21 +1018,7 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         return;
     }
     case 148: {
-        DebuffItem items[GK_MAX_DEBUFF_ITEMS];
-        int n = collect_debuffs(c, items);
-        if (n < 0) return;
-        int take = value < 1 ? n : (value < n ? (int)value : n);
-        for (int i = 0; i < take; i++) {
-            if (items[i].kind == 1000) {
-                int sid = items[i].row;
-                for (int j = S->play_card_limits.n - 1; j >= 0; j--)
-                    if (S->play_card_limits.v[j][0].i == sid) remove_timed_layer(&S->play_card_limits, j);
-                debuff_sequence_remove(c, -sid - 2);
-            } else {
-                clear_debuff_status(c, items[i].kind);
-            }
-            if (c->unsup) return;
-        }
+        recover_debuffs(c, value);
         return;
     }
     case 129: {
@@ -946,10 +1076,15 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
     }
     case 130: {
         int64_t source = S->parameter_buff_remaining;
+        if (source <= 0) return;
+        const int64_t before = S->lesson_buff;
         int64_t gain = ceil_f32(f32_mul(f32_div((double)value, 1000.0), (double)source) - 0.0001);
         for (int64_t i = 0, n = e->has_count ? e->count : 1; i < n; i++)
             S->lesson_buff = imax(0, S->lesson_buff + add_lesson_buff_value(c, gain));
         S->parameter_buff_remaining = ceil_f32(f32_mul(1.0 - f32_div((double)E_v2(e), 1000.0), (double)source));
+        // Finish the conversion before dispatch so any triggered grants survive.
+        const int64_t gained = S->lesson_buff - before;
+        if (gained > 0) raise_direct_status_change(c, 10, gained);
         return;
     }
     case 126: {
@@ -1014,6 +1149,7 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
     case 167: over_preservation(c); return;
     case 168: {
         int64_t source = S->lesson_buff;
+        if (source <= 0) return;
         int64_t turns = add_parameter_buff_turns(c, ceil_f32(f32_mul(f32_div((double)value, 1000.0), (double)source) - 0.0001));
         grant_parameter_buff_turns(c, turns);
         S->lesson_buff = ceil_f32(f32_mul(1.0 - f32_div((double)E_v2(e), 1000.0), (double)source));
@@ -1050,7 +1186,9 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
                      : t == 172 ? &S->full_power_lesson_multiple_additive_layers
                                 : &S->concentration_lesson_multiple_additive_layers;
         int64_t duration = e->has_turn && e->turn > 0 ? e->turn : 0;
+        const int before = L->n;
         if (!fold_layer(c, L, 1, f32_div((double)value, 1000.0), 0, duration, 0)) return;
+        if (t == 155 && L->n > before) mark_debuff_layer(S, L);
         double sum = 0.0; for (int j = 0; j < L->n; j++) sum += num_as_double(&L->v[j][0]);
         if (t == 155) S->lesson_parameter_multiple_down = f32(sum);
         else if (t == 172) S->full_power_lesson_multiple_additive = f32(sum);
@@ -1101,17 +1239,17 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         return;
     }
 
-    case 63: S->extra_turns += 1; return;
+    case 63:
+        // An extra turn extends the exam, never a scheduled idol handoff.
+        if (S->limit_turn > c->R->limit_turn) S->limit_turn++;
+        else S->extra_turns++;
+        return;
     case 84: {
         int64_t duration = e->has_turn ? e->turn : 0;
-        int64_t until = duration <= 0 ? -1 : debuff_until(c, duration);
         TupleList *L = &S->stamina_consumption_add_fix_layers;
-        if (L->n >= GKMS_MAX_LAYERS) UNSUP_RET(c, t, );
-        memset(L->v[L->n], 0, sizeof(L->v[L->n]));
-        L->len[L->n] = 2;
-        L->v[L->n][0].tag = 0; L->v[L->n][0].i = E_v1(e); L->v[L->n][0].f = 0.0;
-        L->v[L->n][1].tag = 0; L->v[L->n][1].i = until; L->v[L->n][1].f = 0.0;
-        L->n++;
+        const int before = L->n;
+        if (!fold_layer(c, L, 0, 0.0, value, duration, 0)) return;
+        if (L->n > before) mark_debuff_layer(S, L);
         S->stamina_consumption_add_fix = add_fix_sum(L);
         return;
     }
@@ -1135,9 +1273,9 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
         return;
     }
     case 237: {
-        if (!c->R->synchro) UNSUP_RET(c, t, );
+        // Ordinary item enchants can grant Metamorphose without enabling fusion.
         if (S->meta_stage) return;
-        int64_t total = (int64_t)c->R->limit_turn + S->extra_turns;
+        int64_t total = (S->limit_turn > 0 ? S->limit_turn : (int64_t)c->R->limit_turn) + S->extra_turns;
         S->meta_before_turns = (total * c->M->es_meta[0] + 500) / 1000;
         S->meta_stage = S->turn <= S->meta_before_turns ? 1 : 2;
         return;
@@ -1149,19 +1287,19 @@ GK_OUTLINE void apply_effect_body(Core *c, const Eff *e, int64_t permil) {
 // exam.py apply_card_effect
 GK_FN void apply_card_effect(Core *c, const Resolved *card, const Eff *src, int64_t permil) {
     int t = src->type;
-    int lesson_add = card->lesson_add && (t == 1 || t == 23 || t == 56 || t == 132 || t == 147 || t == 183);
+    int lesson_add = card->lesson_add && (t == 1 || t == 23 || t == 56 || t == 118 || t == 132 || t == 147 || t == 183);
     int64_t add = res_get(card->n_va, card->va_t, card->va_v, t);
     int64_t tadd = res_get(card->n_ta, card->ta_t, card->ta_v, t);
     int turn_add = tadd && src->has_turn && src->turn != -1;
-    int count_add = card->lesson_count_add && (t == 1 || t == 23 || t == 56 || t == 132 || t == 183);
+    int count_add = card->lesson_count_add && (t == 1 || t == 23 || t == 56 || t == 118 || t == 132 || t == 183);
     c->card_own_depth++;
     if (!lesson_add && !add && !turn_add && !count_add) apply_effect(c, src, permil);
     else {
         Eff e = *src;
-        if (lesson_add) { e.v1 = E_v1(&e) + card->lesson_add; e.has_v1 = 1; }
-        if (add) { e.v1 = E_v1(&e) + add; e.has_v1 = 1; }
+        if (lesson_add) { e.v1 = imax(0, E_v1(&e) + card->lesson_add); e.has_v1 = 1; }
+        if (add) { e.v1 = imax(0, E_v1(&e) + add); e.has_v1 = 1; }
         if (turn_add) { e.turn = e.turn + tadd; }
-        if (count_add) { e.count = ((e.has_count && e.count) ? e.count : 1) + card->lesson_count_add; e.has_count = 1; }
+        if (count_add) { e.count = imax(0, (e.has_count ? e.count : 1) + card->lesson_count_add); e.has_count = 1; }
         apply_effect(c, &e, permil);
     }
     c->card_own_depth--;
@@ -1219,6 +1357,19 @@ GK_FN void pay_card_status_cost(Core *c, const Resolved *r) {
     else if (ct == 6) consume_pbm_turns(c, cv);
 }
 
+// Eligibility queries never spend charges. A bundle checks in payment order
+// against a local reservation count so one free play cannot pay twice.
+GK_FN int matching_cost_change(Core *c, int slot, const int *used) {
+    ExamStateP *s = ST(c);
+    for (int i = 0; i < s->n_play_card_cost_changes; ++i) {
+        const CostChange *cc = &s->play_card_cost_changes[i];
+        if (cc->remaining <= (used ? used[i] : 0)) continue;
+        const SearchRow *only = search_row(c, cc->search_id);
+        if (!only || matches_search(c, slot, only)) return i;
+    }
+    return -1;
+}
+
 GK_FN void pay_card_stamina_cost(Core *c, const CardView *pc) {
     ExamStateP *S = ST(c);
     S->_in_turn_start = 0;
@@ -1227,8 +1378,8 @@ GK_FN void pay_card_stamina_cost(Core *c, const CardView *pc) {
     if (c->unsup) return;
     const Resolved *r = &pc->r;
     const CardRow *row = rrow(c, r);
-    int64_t force = row->has_force ? row->force : 0;
-    int64_t stam = row->has_stamina ? row->stamina : 0;
+    const int64_t force = row->has_force ? row->force : 0;
+    const int64_t stam = row->has_stamina ? row->stamina : 0;
     if (!force && !stam && row->cost_type) {
         if (S->idol_status_type == GK_STANCE_CONCENTRATION && S->idol_status_step_count >= 2) {
             int64_t before = S->stamina;
@@ -1238,37 +1389,24 @@ GK_FN void pay_card_stamina_cost(Core *c, const CardView *pc) {
         return;
     }
     const Card *inst = &c->g.cards[pc->slot];
-    if (inst->has_panic_stamina_fix) {
-        int64_t extra = (S->idol_status_type == GK_STANCE_CONCENTRATION && S->idol_status_step_count >= 2)
-                        ? c->M->es_conc_penetrate_reduce2 : 0;
-        int64_t before = S->stamina;
-        damage_stamina(c, inst->panic_stamina_fix, force != 0);
-        int64_t lost = imax(0, before - S->stamina - extra);
-        raise_stamina_reduced(c, 20, lost, 0);
-        raise_stamina_reduced(c, 24, lost, pc);
-        return;
-    }
-    int active = -1;
-    for (int i = 0; i < S->n_play_card_cost_changes; i++) {
-        if (S->play_card_cost_changes[i].remaining <= 0) continue;
-        const SearchRow *only = search_row(c, S->play_card_cost_changes[i].search_id);
-        if (only && !matches_search(c, pc->slot, only)) continue;
-        active = i; break;
-    }
+    // ConsumeCardCost spends a matching override before reading the card's temporary cost.
+    // IsStaminaCostPenetrate stays set even when customization reduces the base to zero.
+    const int active = matching_cost_change(c, pc->slot, 0);
     int64_t cost;
     if (active >= 0) {
         cost = S->play_card_cost_changes[active].value;
         S->play_card_cost_changes[active].remaining -= 1;
+    } else if (inst->has_panic_stamina_fix) {
+        cost = inst->panic_stamina_fix;
+    } else if (force > 0) {
+        cost = imax(0, force - r->cost_pen_reduce);
     } else {
-        if (force) force = imax(0, force - r->cost_pen_reduce);
-        cost = force ? force : stam;
-        int fpp = row->cost_type == 5;
-        cost = imax(0, cost - (force ? 0 : r->cost_reduce) + ((!force && !fpp) ? r->cost_add : 0));
+        cost = imax(0, stam - r->cost_reduce + (row->cost_type == 5 ? 0 : r->cost_add));
     }
     int64_t extra = (S->idol_status_type == GK_STANCE_CONCENTRATION && S->idol_status_step_count >= 2)
                     ? c->M->es_conc_penetrate_reduce2 : 0;
     int64_t before = S->stamina;
-    damage_stamina(c, cost, force != 0);
+    damage_stamina(c, cost, force > 0);
     int64_t lost = imax(0, before - S->stamina - extra);
     raise_stamina_reduced(c, 20, lost, 0);
     raise_stamina_reduced(c, 24, lost, pc);
@@ -1276,7 +1414,7 @@ GK_FN void pay_card_stamina_cost(Core *c, const CardView *pc) {
 
 // exam.py card_play_select -> (sel2, sel23, sel25)
 GK_FN void card_play_select(Core *c, const CardView *pc, int16_t *sel2, int *n2, int16_t *sel23, int *n23,
-                            int16_t *sel25, int *n25) {
+                            int16_t *sel25, int *n25, int effects_allowed = 1) {
     ExamStateP *S = ST(c);
     S->_in_turn_start = 0;
     snap_take(c, &c->play_start);
@@ -1292,7 +1430,7 @@ GK_FN void card_play_select(Core *c, const CardView *pc, int16_t *sel2, int *n2,
         const SearchRow *sr = search_row(c, b.search_id);
         if (!sr) UNSUP_RET(c, b.search_id, );
         S->effect_play_count_buffs[kept] = b;
-        if (search_match(c, sr, &pc->r, rrow(c, &pc->r)->id, -1, 0, pc->slot)) {
+        if (effects_allowed && search_match(c, sr, &pc->r, rrow(c, &pc->r)->id, -1, 0, pc->slot)) {
             if (chosen < 0 || b.repeat_count > S->effect_play_count_buffs[chosen].repeat_count) chosen = kept;
         }
         kept++;
@@ -1314,6 +1452,9 @@ GK_FN void card_play_select(Core *c, const CardView *pc, int16_t *sel2, int *n2,
     if (c->phase_candidates[44]) for (int i = 0; i < S->n_tes; i++) {
         const TriggerRow *t = trig_row(c, S->tes[i].trigger);
         if (!t) UNSUP_RET(c, 0, );
+        const TES *ts = &S->tes[i];
+        if (ts->remaining_turns == 0 || (ts->limit_count >= 0 && ts->spent_total >= ts->limit_count)
+            || (ts->limit_count_in_turn >= 0 && ts->spent_in_turn >= ts->limit_count_in_turn)) continue;
         if (trig_has_phase(c, t, 44) && (!t->n_fst || field_status_ok(c, t, 0) != 0)
             && card_matches_trigger_search(c, t, pc)) {
             S->tes[i].interval44_count = (S->tes[i].has_interval44 ? S->tes[i].interval44_count : 0) + 1;
@@ -1335,6 +1476,9 @@ GK_FN void card_play_select(Core *c, const CardView *pc, int16_t *sel2, int *n2,
     if (c->phase_candidates[25]) for (int i = 0; i < S->n_tes; i++) {
         const TriggerRow *t = trig_row(c, S->tes[i].trigger);
         if (!t) UNSUP_RET(c, S->tes[i].trigger, );
+        const TES *ts = &S->tes[i];
+        if (ts->remaining_turns == 0 || (ts->limit_count >= 0 && ts->spent_total >= ts->limit_count)
+            || (ts->limit_count_in_turn >= 0 && ts->spent_in_turn >= ts->limit_count_in_turn)) continue;
         if (trig_has_phase(c, t, 25) && card_matches_trigger_search(c, t, pc)
             && !(t->n_fst && field_status_ok(c, t, 0) == 0)) S->tes[i].phase_count += 1;
         if (c->unsup) return;
@@ -1363,8 +1507,11 @@ GK_FN void card_play_record(Core *c, const CardView *pc) {
 
 struct AfterPlay { int16_t s3[MAX_SEL], s44[MAX_SEL]; int n3, n44; };
 GK_FN void after_play_select(Core *c, const CardView *pc, AfterPlay *a) {
+    if (ST(c)->has_score_limit && ST(c)->score >= ST(c)->score_limit) { a->n3 = a->n44 = 0; return; }
     a->n3 = select_triggers(c, 3, pc, 0, a->s3); if (c->unsup) return;
+    spend_trigger_uses(c, a->s3, a->n3); if (c->unsup) return;
     a->n44 = select_triggers(c, 44, pc, ST(c)->play_count, a->s44);
+    if (!c->unsup) spend_trigger_uses(c, a->s44, a->n44);
 }
 
 GK_FN void card_played(Core *c, const CardView *pc, int64_t permil, const AfterPlay *chosen) {
@@ -1375,8 +1522,10 @@ GK_FN void card_played(Core *c, const CardView *pc, int64_t permil, const AfterP
     if (S->has_score_limit && S->score >= S->score_limit) { S->current_card_effect_repeat = 0; return; }
     AfterPlay here;
     if (!chosen) { after_play_select(c, pc, &here); if (c->unsup) return; chosen = &here; }
-    run_triggers(c, chosen->s3, chosen->n3, 3, pc, 0, permil); if (c->unsup) return;
-    run_triggers(c, chosen->s44, chosen->n44, 44, pc, S->play_count, permil); if (c->unsup) return;
+    if (chosen->n3) run_triggers_body(c, chosen->s3, chosen->n3, 3, pc, 0, permil, 1);
+    if (c->unsup) return;
+    if (chosen->n44) run_triggers_body(c, chosen->s44, chosen->n44, 44, pc, S->play_count, permil, 1);
+    if (c->unsup) return;
     clear_card_played_skips(c);
     S->current_card_effect_repeat = 0;
 }
@@ -1398,7 +1547,7 @@ GK_OUTLINE SlotMask zone_mask(const Core *c, int k) {
     return m;
 }
 // exam_session.py _dispatch_card_moves, one zone.
-GK_FN void dispatch_zone_moves(Core *c, int k, SlotMask before, int64_t permil, SlotMask quiet = {}) {
+GK_FN void dispatch_zone_moves(Core *c, int k, SlotMask before, int64_t permil) {
     int z = move_zone(k);
     if (!c->phase_candidates[29 + k]) {
         for (int i = 0; i < zlen(c, z); i++) {
@@ -1415,18 +1564,15 @@ GK_FN void dispatch_zone_moves(Core *c, int k, SlotMask before, int64_t permil, 
     for (int i = 0; i < ne; i++) {
         CardView pv; pv.slot = entered[i];
         resolved_copy(&pv.r, refresh_card(c, entered[i]));
-        if (has_slot(quiet, entered[i])) continue;
+        if (z == Z_LOST && !claim_lost_entry(c, entered[i])) continue;
         dispatch(c, 29 + k, &pv, 0, permil);
         if (c->unsup) return;
     }
 }
-GK_FN void dispatch_card_moves(Core *c, SlotMask hand, SlotMask grave, SlotMask lost, int64_t permil) {
-    SlotMask quiet = c->lost_by_enchant;
-    for (int w = 0; w < GKMS_MAX_CARDS / 64; w++) quiet.word[w] |= c->lost_told.word[w];
-    c->lost_by_enchant = {}; c->lost_told = {};
+GK_FN void dispatch_card_moves_body(Core *c, SlotMask hand, SlotMask grave, SlotMask lost, int64_t permil) {
     dispatch_zone_moves(c, 0, hand, permil); if (c->unsup) return;
     dispatch_zone_moves(c, 1, grave, permil); if (c->unsup) return;
-    dispatch_zone_moves(c, 2, lost, permil, quiet);
+    dispatch_zone_moves(c, 2, lost, permil);
     uint64_t removed = 0;
     for (int w = 0; w < GKMS_MAX_CARDS / 64; w++) removed |= c->sy_removed.word[w];
     if (c->unsup || !removed) return;
@@ -1442,8 +1588,19 @@ GK_FN void dispatch_card_moves(Core *c, SlotMask hand, SlotMask grave, SlotMask 
     }
 }
 
-// the effects run on the caller's view, not on a copy of it (688 bytes of local memory per play on the GPU).
+GK_FN void dispatch_card_moves(Core *c, SlotMask hand, SlotMask grave, SlotMask lost, int64_t permil,
+                               int outer_moves_pending = 0) {
+    dispatch_card_moves_body(c, hand, grave, lost, permil);
+    if (!outer_moves_pending) {
+        c->lost_by_enchant = {};
+        c->lost_told = {};
+    }
+}
+
+// Older snapshots may omit PlayCount. Only an enchant bound to this instance
+// can provide the missing evidence of a prior play.
 GK_FN int once_play_effect_done(const Core *c, int slot, const Eff *e) {
+    if (has_slot(c->played_slots, slot)) return 1;
     const ExamStateP *S = &c->g.st;
     for (int i = 0; i < S->n_tes; i++)
         if (S->tes[i].owner_card == slot && S->tes[i].enchant_id == e->enchant) return 1;
@@ -1451,6 +1608,10 @@ GK_FN int once_play_effect_done(const Core *c, int slot, const Eff *e) {
 }
 GK_FN void run_card_effects(Core *c, const CardView *pc, int64_t permil, int skip_once) {
     ExamStateP *S = ST(c);
+    // AppendCardPlayEffectExecuteCommands tests the count before this play.
+    // Repetitions share that same play and run only the ordinary links again.
+    skip_once |= has_slot(c->played_slots, pc->slot);
+    mark_slot(c->played_slots, pc->slot);
     Resolved *view = const_cast<Resolved *>(&pc->r);
     int64_t lesson_add0 = view->lesson_add;
     Resolved *outer = c->playing_resolved;
@@ -1462,7 +1623,6 @@ GK_FN void run_card_effects(Core *c, const CardView *pc, int64_t permil, int ski
             if (L->once && (skip_once || rep > 0)) continue;
             const Eff *e = eff_ptr(c, L->effect);
             if (!e) UNSUP_RET(c, L->effect, );
-            if (L->once && once_play_effect_done(c, pc->slot, e)) continue;
             if (!should_apply_card_effect(c, L)) continue;
             if (c->unsup) return;
             apply_card_effect(c, &pc->r, e, permil);
@@ -1473,7 +1633,7 @@ GK_FN void run_card_effects(Core *c, const CardView *pc, int64_t permil, int ski
     view->lesson_add = lesson_add0;
 }
 
-GK_FN void force_play(Core *c, int slot, int turn_start);
+GK_FN void force_play(Core *c, int slot, int turn_start, int outer_moves_pending = 0);
 
 // a card drawn by one of them queues its own and runs in this same loop
 GK_FN void drain_move_effects(Core *c) {
@@ -1520,28 +1680,43 @@ GK_FN void drain_move_effects_now(Core *c) {
 
 // exam_session.py ExamSession ``turn_start`` -- start_turn's drain, whose plays are still in the turn-start flow
 // (force_play)
-GK_FN void drain_force_plays(Core *c, int turn_start) {
+GK_FN void drain_force_plays(Core *c, int turn_start, int outer_moves_pending = 0) {
     while (ST(c)->n_force > 0) {
         int s = ST(c)->force[0];
+        // Bit 0 retains the resolved-card marker. Bit 1 marks a paid UsePool command.
+        if (ST(c)->force_has_resolved[0] & 2) c->g.cards[s].force_pays_cost = 1;
         for (int i = 0; i + 1 < ST(c)->n_force; i++) {
             ST(c)->force[i] = ST(c)->force[i + 1];
             ST(c)->force_has_resolved[i] = ST(c)->force_has_resolved[i + 1];
         }
         ST(c)->n_force--;
-        force_play(c, s, turn_start);
+        force_play(c, s, turn_start, outer_moves_pending);
         if (c->unsup) return;
     }
 }
 
+GK_FN int can_pay_card_cost(Core *c, int slot);
+GK_FN int play_trigger_met(Core *c, const Resolved *r) {
+    if (r->play_trigger < 0) return 1;
+    const TriggerRow *pt = trig_row(c, r->play_trigger);
+    if (!pt) UNSUP_RET(c, r->play_trigger, 0);
+    return !pt->n_fst || field_statuses_hold(c, pt);
+}
+
 // exam_session.py force_play
-GK_FN void force_play(Core *c, int slot, int turn_start) {
+GK_FN void force_play(Core *c, int slot, int turn_start, int outer_moves_pending) {
     ExamStateP *S = ST(c);
     int keep_ts = turn_start && S->_in_turn_start;
+    const int paid = c->g.cards[slot].force_pays_cost > 0;
+    c->g.cards[slot].force_pays_cost = -1;
+    CardView pv; pv.slot = slot; resolved_copy(&pv.r, refresh_card(c, slot));
+    if (c->unsup) return;
+    // UsePool validates a paid card before removing it, without requiring a manual play.
+    if (paid && (!can_pay_card_cost(c, slot) || !play_trigger_met(c, &pv.r))) return;
     static const int ZO[5] = { Z_HAND, Z_DECK, Z_GRAVE, Z_LOST, Z_HOLD };
     int in_pile = 0;
     for (int k = 0; k < 5; k++) { int i = zfind(c, ZO[k], slot); if (i >= 0) { zpop(c, ZO[k], i); in_pile = 1; break; } }
     if (in_pile) c->g.cards[slot].type9_moved = -1;
-    CardView pv; pv.slot = slot; resolved_copy(&pv.r, refresh_card(c, slot));
     int outer = S->playing_card;
     S->playing_card = slot;
     c->live_hand_valid = 1; c->n_live_hand = 0;
@@ -1552,29 +1727,60 @@ GK_FN void force_play(Core *c, int slot, int turn_start) {
     }
     SlotMask zb0 = zone_mask(c, 0), zb1 = zone_mask(c, 1), zb2 = zone_mask(c, 2);
     int64_t permil = parameter_permil(c);
-    if (c->g.cards[slot].force_pays_cost > 0) {
-        c->g.cards[slot].force_pays_cost = -1;
-        pay_card_stamina_cost(c, &pv); if (c->unsup) return;
-        if (keep_ts) S->_in_turn_start = 1;
-        pay_card_status_cost(c, &pv.r); if (c->unsup) return;
-    }
+    // ExecuteCardCommandImpl queues play triggers even when the card's own
+    // effects fail IsPlayable. It chooses repeat charges before paying the cost.
+    const int allowed = play_trigger_met(c, &pv.r);
+    if (c->unsup) return;
     int16_t s2[MAX_SEL], s23[MAX_SEL], s25[MAX_SEL]; int n2, n23, n25;
-    card_play_select(c, &pv, s2, &n2, s23, &n23, s25, &n25); if (c->unsup) return;
+    card_play_select(c, &pv, s2, &n2, s23, &n23, s25, &n25, allowed); if (c->unsup) return;
+    int16_t s34[MAX_SEL]; int n34 = 0, consumed = 0;
+    if (paid) {
+        const int ct = (int)card_cost_type(c, &pv.r);
+        if (!ct) {
+            pay_card_stamina_cost(c, &pv);
+            c->pending_card.valid = 0;
+            if (c->unsup) return;
+        } else {
+            pay_card_status_cost(c, &pv.r); if (c->unsup) return;
+            if (c->phase_candidates[34]) {
+                const Snap *p = &c->play_start;
+                if (ct == 1 && S->lesson_buff < p->lesson_buff) consumed = 10;
+                else if (ct == 2 && S->review < p->review) consumed = 18;
+                else if (ct == 3 && S->aggressive < p->aggressive) consumed = 22;
+                else if (ct == 4 && S->parameter_buff_remaining < p->parameter_buff) consumed = 2;
+                else if (ct == 5 && S->full_power_point < p->fpp) consumed = 49;
+                else if (ct == 6 && pbm_left(S) < p->pbm_turns) consumed = 129;
+                if (consumed) {
+                    snap_take(c, &c->consume);
+                    c->consume_valid = 1;
+                    n34 = select_triggers(c, 34, &pv, consumed, s34);
+                    c->consume_valid = 0;
+                    if (c->unsup) return;
+                    spend_trigger_uses(c, s34, n34); if (c->unsup) return;
+                }
+            }
+        }
+    }
     if (keep_ts) S->_in_turn_start = 1;
     run_triggers(c, s2, n2, 2, &pv, 0, permil); if (c->unsup) return;
     run_triggers(c, s25, n25, 25, &pv, S->turn_play_count + 1, permil); if (c->unsup) return;
     run_triggers(c, s23, n23, 23, &pv, S->play_count, permil); if (c->unsup) return;
-    run_card_effects(c, &pv, permil, 1); if (c->unsup) return;
+    // ExecuteCardCommandImpl increments PlayCount even when IsPlayable
+    // suppressed the effects. Rejected paid commands returned before this point.
+    if (allowed) { run_card_effects(c, &pv, permil, 0); if (c->unsup) return; }
+    else mark_slot(c->played_slots, slot);
     card_played(c, &pv, permil, 0); if (c->unsup) return;
+    if (n34) { run_triggers_body(c, s34, n34, 34, &pv, consumed, permil, 1); if (c->unsup) return; }
     if (in_pile) finish_play(c, slot);
     else reset_card_upgrades(c, slot);
     if (c->unsup) return;
-    dispatch_card_moves(c, zb0, zb1, zb2, permil); if (c->unsup) return;
+    dispatch_card_moves(c, zb0, zb1, zb2, permil, outer_moves_pending); if (c->unsup) return;
     S->playing_card = outer;
     if (c->blog) bind_event(c, 2, c->g.cards[slot].produce_card_id, (int32_t)c->g.cards[slot].current_upgrade_count);
 }
 
 // exam.py ExamState.end_turn
+GK_FN void finish_turn_effects(Core *c, int explicit_, int64_t permil, int drain, int has_early, int64_t early);
 GK_FN void state_end_turn(Core *c, int explicit_, int64_t permil, int drain) {
     if (c->R->skip_clears_adds && explicit_ && (c->R->skip_clears_adds == 2 || ST(c)->turn_play_count == 0)) {
         ST(c)->playable_add_stock = 0;
@@ -1592,14 +1798,22 @@ GK_FN void state_end_turn(Core *c, int explicit_, int64_t permil, int drain) {
         dispatch(c, 41, 0, 0, permil); if (c->unsup) return;
     }
     if (S->n_missions && !score_clear) count_missions(c, 5, 0, 0);
-    dispatch(c, 5, 0, 0, permil); if (c->unsup) return;
     {
+        // The client builds one command list before executing any end-turn effects.
+        int16_t s5[MAX_SEL], s43[MAX_SEL], s42[MAX_SEL];
+        const int n5 = select_triggers(c, 5, 0, 0, s5);
+        if (c->unsup) return;
+        const int n43 = S->turn >= 2 ? select_triggers(c, 43, 0, S->turn, s43) : 0;
+        if (c->unsup) return;
+        const int n42 = select_triggers(c, 42, 0, S->turn, s42);
+        if (c->unsup) return;
         TimerQueue *q = &S->end_turn_timer_queue;
         int k = -1;
         for (int i = 0; i < q->n; i++) if (q->turn[i] == S->turn) k = i;
+        int32_t ids[GKMS_MAX_TIMER_IDS];
+        int8_t cards[GKMS_MAX_TIMER_IDS];
+        const int n = k < 0 ? 0 : q->nids[k];
         if (k >= 0) {
-            int32_t ids[GKMS_MAX_TIMER_IDS]; int n = q->nids[k];
-            int8_t cards[GKMS_MAX_TIMER_IDS];
             memcpy(cards, c->end_timer_has_card[k], n * sizeof(cards[0]));
             for (int j = 0; j < n; j++) ids[j] = q->ids[k][j];
             for (int i = k; i + 1 < q->n; i++) {
@@ -1609,22 +1823,38 @@ GK_FN void state_end_turn(Core *c, int explicit_, int64_t permil, int drain) {
                 for (int j = 0; j < GKMS_MAX_TIMER_IDS; j++) q->ids[i][j] = q->ids[i + 1][j];
             }
             q->n--;
+        }
+        if (n5) spend_trigger_uses(c, s5, n5);
+        if (n43) spend_trigger_uses(c, s43, n43);
+        if (n42) spend_trigger_uses(c, s42, n42);
+        if (c->unsup) return;
+        if (n5) run_triggers_body(c, s5, n5, 5, 0, 0, permil, 1);
+        if (c->unsup) return;
+        if (n43) run_triggers_body(c, s43, n43, 43, 0, S->turn, permil, 1);
+        if (c->unsup) return;
+        if (n42) run_triggers_body(c, s42, n42, 42, 0, S->turn, permil, 1);
+        if (c->unsup) return;
+        if (n) {
             for (int j = 0; j < n; j++) {
                 int ind = ids[j] < 0;
                 int32_t id = ind ? ~ids[j] : ids[j];
                 const Eff *e = eff_ptr(c, id); if (!e) UNSUP_RET(c, id, );
                 const int8_t parent_card = c->firing_timer_has_card;
                 c->firing_timer_has_card = cards[j];
-                if (ind) c->indirect_depth += 1;
+                int gate = 0;
+                if (ind) { c->indirect_depth += 1; gate = gate_open(c, 0); }
                 apply_effect(c, e, permil);
-                if (ind) c->indirect_depth -= 1;
+                if (ind) { gate_close(c, gate); c->indirect_depth -= 1; }
                 c->firing_timer_has_card = parent_card;
                 if (c->unsup) return;
             }
         }
     }
-    if (S->turn >= 2) { dispatch(c, 43, 0, S->turn, permil); if (c->unsup) return; }
     if (!client_order && S->turn_play_count == 0 && explicit_) { dispatch(c, 41, 0, 0, permil); if (c->unsup) return; }
+    finish_turn_effects(c, explicit_, permil, drain, has_early, early);
+}
+GK_FN void finish_turn_effects(Core *c, int explicit_, int64_t permil, int drain, int has_early, int64_t early) {
+    ExamStateP *S = ST(c);
     if (S->review >= 1) {
         int64_t v = ceil_f32(f32_mul(S->review_multiple, (double)S->review));
         int64_t n = 1 + (S->review_count_add > 0 ? S->review_count_add : 0);
@@ -1638,7 +1868,7 @@ GK_FN void state_end_turn(Core *c, int explicit_, int64_t permil, int drain) {
         }
     }
     deck_end_turn(c);
-    if (drain) { drain_force_plays(c, 0); if (c->unsup) return; }
+    if (drain) { drain_force_plays(c, 0, 1); if (c->unsup) return; }
     for (int i = 0; i < S->n_tes; i++) {
         if (S->tes[i].passing_turn_start && S->tes[i].remaining_turns != NONE) S->tes[i].remaining_turns -= 1;
         S->tes[i].passing_turn_start = 0;
@@ -1664,7 +1894,7 @@ GK_FN void state_end_turn(Core *c, int explicit_, int64_t permil, int drain) {
     S->parameter_buff_passing_turn_start = 0;
     S->parameter_buff_until_turn = S->parameter_buff_remaining ? S->turn + S->parameter_buff_remaining : NONE;
     if (S->has_score_limit && S->score >= S->score_limit) {
-        int64_t recovery = imax(0, c->R->limit_turn - S->turn + 1) * c->M->es_turn_end_recovery;
+        int64_t recovery = c->battle_cap ? 0 : imax(0, c->R->limit_turn - S->turn + 1) * c->M->es_turn_end_recovery;
         S->stamina = imin(S->max_stamina, imax(0, S->stamina + recovery));
     }
     else if (explicit_ && has_early) {}
@@ -1748,7 +1978,6 @@ GK_FN void state_start_turn_pre(Core *c, int64_t turn, int64_t cpt, int64_t perm
     S->turn_playable_adds = 0;
     sync_playable(S);
     tg_expire(c, turn); if (c->unsup) return;
-    if (ano_turn_start_transition(c, permil) == 0 || c->unsup) return;
     S->stance_lock_passing_turn_start = 1;
     for (int i = 0; i < S->full_power_point_additive_layers.n; i++)
         S->full_power_point_additive_layers.v[i][2].i = 1;
@@ -1859,6 +2088,10 @@ GK_FN void state_start_turn_pre(Core *c, int64_t turn, int64_t cpt, int64_t perm
         S->review_count_add = 0;
         S->review_count_add_until_turn = NONE;
     }
+    if (S->debuff_since.n) expire_debuff_sequences(c);
+    // SpendTurn and ClearTurnState precede automatic stance changes. Their
+    // triggers use this turn's active effects, attribute and per-turn counters.
+    if (ano_turn_start_transition(c, permil) == 0 || c->unsup) return;
     apply_gimmick_rows(c, turn, 0, permil);
     if (c->unsup) return;
     const int queued = S->n_force;
@@ -1932,6 +2165,9 @@ GK_FN void open_dispatch_exam_start(Core *c) {
     dispatch(c, 6, 0, 0, pm);
 }
 
+GK_FN void session_deal_turn(Core *c, int first_turn, int full_power_turn, const OpenDesc *op);
+GK_FN void session_after_deal(Core *c, int first_turn);
+GK_FN void session_mark_start(Core *c);
 GK_FN void session_start_turn(Core *c) {
     ExamStateP *S = ST(c);
     c->effect_draws = 0;
@@ -1974,6 +2210,14 @@ GK_FN void session_start_turn(Core *c) {
     }
     state_start_turn_pre(c, turn, pt, (pt >= 1 && pt <= 3 && c->R->has_permil[pt]) ? c->R->permil[pt] : NONE);
     if (c->unsup) return;
+    session_deal_turn(c, first_turn, full_power_turn, op);
+}
+
+// A live selection in the start phase already owns the shuffled deck,
+// RNG, spent charges and pre-draw effects. Continue here, without re-entry.
+GK_FN void session_deal_turn(Core *c, int first_turn, int full_power_turn, const OpenDesc *op) {
+    ExamStateP *S = ST(c);
+    const int64_t turn = S->turn;
     int64_t draw_down = 0;
     for (int i = 0; i < S->card_draw_down_layers.n; i++)
         if (timed_layer_live(c, &S->card_draw_down_layers, i, turn, 115))
@@ -1982,43 +2226,50 @@ GK_FN void session_start_turn(Core *c) {
     int16_t out[GKMS_MAX_CARDS];
     int drawn;
     c->move_defer = 1;
-    if (first_turn && op->initial_mode != 0 && op->n_initial > 0) {
-        int16_t init[16]; int ni = 0;
-        if (op->initial_mode == 1) {
+    // SetInitialCard fills the opening hand to the target. Later turns
+    // distribute a fresh batch irrespective of cards already in hand.
+    const int64_t want = imax(0, c->g.d_turn_start_distribute - draw_down
+                                  - (first_turn ? zlen(c, Z_HAND) : 0));
+    if (first_turn && (!op || (op->initial_mode != 0 && op->n_initial > 0))) {
+        int ni = 0;
+        if (op && op->n_initial > 16) UNSUP_RET(c, op->n_initial, );
+        if (!op || op->initial_mode == 1) {
+            // Live phase 3 has no OpenDesc. InitialAdd can be supplied by
+            // customization, and a card moved to the front is still initial.
             for (int i = zlen(c, Z_DECK) - 1; i >= 0; i--) {
                 int s = zget(c, Z_DECK, i);
-                for (int k = 0; k < op->n_initial; k++)
-                    if (s == op->initial[k]) { if (ni >= 16) UNSUP_RET(c, ni, ); init[ni++] = (int16_t)s; break; }
+                int initial = 0;
+                if (!op) {
+                    const Resolved *r = refresh_card(c, s);
+                    if (c->unsup) return;
+                    initial = r->is_initial || (c->g.cards[s].has_is_initial && c->g.cards[s].is_initial);
+                } else {
+                    for (int k = 0; k < op->n_initial; k++)
+                        if (s == op->initial[k]) { initial = 1; break; }
+                }
+                if (initial) out[ni++] = (int16_t)zpop(c, Z_DECK, i);
             }
-            for (int k = 0; k < ni; k++)
-                for (int i = 0; i < zlen(c, Z_DECK); i++) if (zget(c, Z_DECK, i) == init[k]) { zpop(c, Z_DECK, i); break; }
         } else if (op->initial_mode == 2) {
             for (int k = 0; k < op->n_initial; k++) {
                 int at = -1;
                 for (int i = 0; i < zlen(c, Z_DECK); i++) if (c->g.cards[zget(c, Z_DECK, i)].produce_card_id == op->initial[k]) { at = i; break; }
                 if (at < 0) UNSUP_RET(c, op->initial[k], );
-                if (ni >= 16) UNSUP_RET(c, ni, );
-                init[ni++] = (int16_t)zpop(c, Z_DECK, at);
+                out[ni++] = (int16_t)zpop(c, Z_DECK, at);
             }
         } else UNSUP_RET(c, op->initial_mode, );
         int room = (int)imax(0, c->g.d_hand_limit - zlen(c, Z_HAND));
-        int64_t want = imax(0, c->g.d_turn_start_distribute - draw_down - ni);
         if (ni > room) {
-            for (int k = ni - 1; k >= room; k--) zinsert(c, Z_DECK, 0, init[k]);
+            for (int k = ni - 1; k >= room; k--) zinsert(c, Z_DECK, 0, out[k]);
             ni = room;
         }
-        int64_t dc = imin(want, (int64_t)zlen(c, Z_DECK) + zlen(c, Z_GRAVE));
-        dc = imin(dc, imax(0, room - ni));
-        int16_t all[80]; int na = 0;
-        for (int k = 0; k < ni; k++) all[na++] = init[k];
+        int64_t dc = imin(imax(0, imin(want, room) - ni), (int64_t)zlen(c, Z_DECK) + zlen(c, Z_GRAVE));
         if (dc > 60) UNSUP_RET(c, dc, );
-        int nd = deck_draw(c, (int)dc, all + na); na += nd;
+        drawn = ni + deck_draw(c, (int)dc, out + ni);
         if (c->unsup) return;
-        add_hand_difference(c, all, na);
-        for (int k = 0; k < na; k++) out[k] = all[k];
-        drawn = na;
+        // The initial cards and the top-up produce one set of hand events.
+        add_hand_difference(c, out, drawn);
     } else {
-        drawn = draw_cards(c, imax(0, c->g.d_turn_start_distribute - draw_down), out);
+        drawn = draw_cards(c, want, out);
     }
     if (c->unsup) return;
     int16_t dealt[GKMS_MAX_CARDS];
@@ -2040,8 +2291,31 @@ GK_FN void session_start_turn(Core *c) {
     if (c->blog) bind_turn_start(c, turn);
     drain_move_effects(c); if (c->unsup) return;
     direct_cards(c, 59, 0, drawn, dealt, 1, parameter_permil(c)); if (c->unsup) return;
-    if (first_turn) { dispatch(c, 28, 0, 0, parameter_permil(c)); if (c->unsup) return; }
-    dispatch(c, 27, 0, 0, parameter_permil(c)); if (c->unsup) return;
+    session_after_deal(c, first_turn);
+}
+GK_FN void session_after_deal(Core *c, int first_turn) {
+    ExamStateP *S = ST(c);
+    const int64_t turn = S->turn;
+    // After the draw, select all four phases before executing the first
+    // effect. A timer cannot change eligibility for this turn's interval.
+    int16_t s28[MAX_SEL], s27[MAX_SEL], s21[MAX_SEL], s22[MAX_SEL];
+    const int n28 = first_turn ? select_triggers(c, 28, 0, 0, s28) : 0;
+    if (c->unsup) return;
+    const int n27 = select_triggers(c, 27, 0, 0, s27);
+    if (c->unsup) return;
+    const int n21 = select_triggers(c, 21, 0, turn, s21);
+    if (c->unsup) return;
+    const int n22 = turn >= 2 ? select_triggers(c, 22, 0, turn, s22) : 0;
+    if (c->unsup) return;
+    if (n28) spend_trigger_uses(c, s28, n28);
+    if (n27) spend_trigger_uses(c, s27, n27);
+    if (n21) spend_trigger_uses(c, s21, n21);
+    if (n22) spend_trigger_uses(c, s22, n22);
+    if (c->unsup) return;
+    if (n28) run_triggers_body(c, s28, n28, 28, 0, 0, parameter_permil(c), 1);
+    if (c->unsup) return;
+    if (n27) run_triggers_body(c, s27, n27, 27, 0, 0, parameter_permil(c), 1);
+    if (c->unsup) return;
     {
         int outer = c->install_origin;
         if (S->n_pending_installs) c->install_origin = c->M->sid_memory;
@@ -2052,7 +2326,8 @@ GK_FN void session_start_turn(Core *c) {
         c->install_origin = outer;
         S->n_pending_installs = 0;
     }
-    dispatch(c, 21, 0, turn, parameter_permil(c)); if (c->unsup) return;
+    if (n21) run_triggers_body(c, s21, n21, 21, 0, turn, parameter_permil(c), 1);
+    if (c->unsup) return;
     {
         TimerQueue *q = &S->effect_timer_queue;
         int k = -1;
@@ -2088,16 +2363,22 @@ GK_FN void session_start_turn(Core *c) {
         }
         S->review_turn_start = S->review;
     }
-    if (turn >= 2) {
-        dispatch(c, 22, 0, turn, parameter_permil(c)); if (c->unsup) return;
-    }
+    if (n22) run_triggers_body(c, s22, n22, 22, 0, turn, parameter_permil(c), 1);
+    if (c->unsup) return;
     drain_force_plays(c, 1); if (c->unsup) return;
+    session_mark_start(c);
+}
+GK_FN void session_mark_start(Core *c) {
+    ExamStateP *S = ST(c);
     S->review_turn_start = S->review;
     mark_playable_turn_start(S);
     if (S->parameter_buff_remaining > 0) S->parameter_buff_passing_turn_start = 1;
     for (int i = 0; i < S->n_tes; i++) S->tes[i].passing_turn_start = 1;
     for (int i = 0; i < S->full_power_point_additive_layers.n; i++) S->full_power_point_additive_layers.v[i][2].i = 1;
     S->turn_playable_start = S->playable;
+    // The passing mark ends the start phase even if the next action is a skip.
+    // Grants from skip and end-turn commands keep their full duration.
+    S->_in_turn_start = 0;
     if (c->force_turn_end) UNSUP_RET(c, 252, );
 }
 
@@ -2123,10 +2404,27 @@ GK_FN void session_end_turn(Core *c, int explicit_) {
 }
 
 // exam.py effect 6: ExamCardCreateId honours movePositionType; targetUpgradeCount rides in v1 (mcompile),
-// pickCountMax is the count.
+// GetPickCountMinMax: resolve reference-based counts before drawing a range.
 GK_FN void apply_card_create_id(Core *c, const Eff *e) {
     int64_t upg = e->has_v1 ? e->v1 : 0;
-    int n = (e->has_pick_max && e->pick_max > 1) ? (int)e->pick_max : 1;
+    int64_t lo = e->has_pick_min ? e->pick_min : 0;
+    int64_t hi = e->has_pick_max ? e->pick_max : 0;
+    if (e->pick_count_type == 2 || e->pick_count_type == 3) {
+        if (e->pick_ref < 0) UNSUP_RET(c, e->id, );
+        const int64_t held = search_count(c, e->pick_ref);
+        if (c->unsup) return;
+        if (e->pick_count_type == 3) {
+            int64_t from = imax(0, held - hi);
+            hi = imax(0, held - lo); lo = from;
+        } else {
+            lo = imax(0, lo - held); hi = imax(0, hi - held);
+        }
+    } else if (!e->has_pick_max && !e->has_pick_min) lo = hi = 1;
+    if (lo < 0 || hi < lo || hi > GKMS_MAX_CARDS) UNSUP_RET(c, e->id, );
+    // Equal bounds, including an empty reference pile, do not advance RNG.
+    int n = (int)(lo == hi ? lo : rng_range(c, lo, hi + 1));
+    if (n == 0) return;
+    if (n > GKMS_MAX_CARDS - c->g.n_cards) UNSUP_RET(c, n, );
     int mp = e->move_pos < 0 ? 4 : e->move_pos;
     if (mp == 4) {
         int32_t pids[GKMS_MAX_CARDS]; int64_t ups[GKMS_MAX_CARDS];
@@ -2143,7 +2441,7 @@ GK_FN void apply_card_create_id(Core *c, const Eff *e) {
         return;
     }
     for (int i = 0; i < n; i++) {
-        if (mp == 2) { int s = new_card(c, e->target_card, upg); if (s < 0) return; zinsert(c, Z_DECK, 0, s); }
+        if (mp == 2) { int s = new_card(c, e->target_card, upg); if (s < 0) return; zinsert(c, Z_DECK, i, s); }
         else if (mp == 5) { int s = new_card(c, e->target_card, upg); if (s < 0) return; zappend(c, Z_GRAVE, s); }
         else UNSUP_RET(c, mp, );
         if (c->unsup) return;
@@ -2157,7 +2455,6 @@ GK_FN int can_play(Core *c, int slot) {
     if (c->force_turn_end) return 0;
     if (c->R->synchro && c->g.cards[slot].fusion_top1 == 0 && sy_count(c, slot) > 1) return sy_can_play_bundle(c, slot);
     const Resolved *r = &c->res[slot];
-    const CardRow *row = rrow(c, r);
     if (S->playable <= 0) return 0;
     GK_COUNT(can_play_calls,1);
     for (int i = 0; i < S->play_card_limits.n; i++) {
@@ -2168,11 +2465,12 @@ GK_FN int can_play(Core *c, int slot) {
         if (!sr) UNSUP_RET(c, (int32_t)S->play_card_limits.v[i][0].i, 0);
         if (search_match(c, sr, r, c->g.cards[slot].produce_card_id, -1, 0, slot)) return 0;
     }
-    if (r->play_trigger >= 0) {
-        const TriggerRow *pt = trig_row(c, r->play_trigger);
-        if (!pt) UNSUP_RET(c, r->play_trigger, 0);
-        if (pt->n_fst && !field_statuses_hold(c, pt)) return 0;
-    }
+    return play_trigger_met(c, r) && can_pay_card_cost(c, slot);
+}
+GK_FN int can_pay_card_cost(Core *c, int slot) {
+    ExamStateP *S = ST(c);
+    const Resolved *r = &c->res[slot];
+    const CardRow *row = rrow(c, r);
     int ct = row->cost_type;
     int64_t need = (row->has_cost_value ? row->cost_value : 0) + (ct > 0 && ct < 8 ? r->scd[ct] : 0);
     if (ct == 5) need += r->cost_fpp_add - r->cost_fpp_reduce;
@@ -2188,6 +2486,8 @@ GK_FN int can_play(Core *c, int slot) {
     if (c->g.cards[slot].has_panic_stamina_fix) base = c->g.cards[slot].panic_stamina_fix;
     else if (pen) base = imax(0, force - r->cost_pen_reduce);
     else base = imax(0, (row->has_stamina ? row->stamina : 0) - r->cost_reduce + r->cost_add);
+    // ValidateSingleCardCost uses GetStaminaCost before a card can be played.
+    // Search overrides belong to ConsumeCardCost (and the separate fusion planner).
     int64_t sd, bd;
     calculate_damage(c, base, pen, 1, &sd, &bd);
     int64_t total = sd + bd;
@@ -2254,10 +2554,15 @@ GK_FN int sy_can_play_bundle(Core *c, int top) {
     int n = 1 + sy_playable_members(c, top, cards + 1);
     if (c->unsup) return 0;
     int64_t need[8] = {0, 0, 0, 0, 0, 0, 0, 0}, base[2] = {0, 0};
-    for (int k = 0; k < n; k++) {
+    int used[GKMS_MAX_SMALL] = {};
+    for (int k = n - 1; k >= 0; --k) {
         int ct, pen; int64_t nd, b;
         sy_card_cost(c, cards[k], &ct, &nd, &b, &pen);
         if (ct > 0 && ct < 8) need[ct] += nd;
+        if (!ct && S->n_play_card_cost_changes && !c->g.cards[cards[k]].has_panic_stamina_fix) {
+            int active = matching_cost_change(c, cards[k], used);
+            if (active >= 0) { b = S->play_card_cost_changes[active].value; ++used[active]; }
+        }
         base[pen] += b;
     }
     for (int ct = 1; ct <= 6; ct++) {
@@ -2347,7 +2652,7 @@ GK_FN void sy_session_play_bundle(Core *c, int index) {
     for (int k = 0; k < nm; k++) { finish_play(c, mem[k]); if (c->unsup) return; }
     tell_lost(c, lost, permil); if (c->unsup) return;
     card_play_record(c, &pv);
-    drain_force_plays(c, 0); if (c->unsup) return;
+    drain_force_plays(c, 0, 1); if (c->unsup) return;
     card_played(c, &pv, permil, &after); if (c->unsup) return;
     dispatch_card_moves(c, zb0, zb1, zb2, permil); if (c->unsup) return;
     if (c->blog) bind_event(c, 1, c->g.cards[top].produce_card_id, pv.r.row >= 0 ? (int32_t)c->M->cards[pv.r.row].upg : 0);
@@ -2401,7 +2706,7 @@ GK_FN void session_play(Core *c, int index) {
     consume_card_play(S);
     { SlotMask lost = zone_mask(c, 2); finish_play(c, slot); tell_lost(c, lost, permil); if (c->unsup) return; }
     card_play_record(c, &pv);
-    drain_force_plays(c, 0); if (c->unsup) return;
+    drain_force_plays(c, 0, 1); if (c->unsup) return;
     card_played(c, &pv, permil, &after); if (c->unsup) return;
     dispatch_card_moves(c, zb0, zb1, zb2, permil); if (c->unsup) return;
     if (c->blog) bind_event(c, 1, c->g.cards[slot].produce_card_id, pv.r.row >= 0 ? (int32_t)c->M->cards[pv.r.row].upg : 0);
@@ -2421,6 +2726,9 @@ GK_FN void session_use_drink(Core *c, int index) {
     SlotMask zb0 = zone_mask(c, 0), zb1 = zone_mask(c, 1), zb2 = zone_mask(c, 2);
     for (int i = index; i + 1 < c->g.n_drinks; i++) c->g.drinks[i] = c->g.drinks[i + 1];
     c->g.n_drinks--;
+    // Mirror compaction of the physical bottle list, including duplicate IDs.
+    unsigned below = (1u << index) - 1u;
+    c->reserved_drinks = (c->reserved_drinks & below) | ((c->reserved_drinks >> 1) & ~below);
     ExamStateP *S = ST(c);
     S->_in_turn_start = 0;
     int32_t outer = c->install_origin;
@@ -2468,7 +2776,7 @@ GK_FN int session_step(Core *c, int kind, int index) {
         if (c->unsup) return 1;
         if (c->g.s_cleared || ST(c)->playable <= 0 || c->force_turn_end) { session_end_turn(c, 0); turn_over = 1; }
     } else if (kind == 1) {
-        if (index < 0 || index >= c->g.n_drinks || c->force_turn_end) return 2;
+        if (index < 0 || index >= c->g.n_drinks || c->force_turn_end || ((c->reserved_drinks >> index) & 1u)) return 2;
         session_use_drink(c, index);
         if (c->unsup) return 1;
         drain_moves_and_forced(c);
@@ -2480,7 +2788,15 @@ GK_FN int session_step(Core *c, int kind, int index) {
         turn_over = 1;
     } else return 2;
     if (c->unsup) return 1;
-    if (turn_over && !c->g.s_finished) session_start_turn(c);
+    if (turn_over && !c->g.s_finished) {
+        session_start_turn(c);
+        // A lesson can finish on a timer before the next decision.
+        if (!c->unsup && !c->g.s_finished && ST(c)->has_score_limit &&
+            ST(c)->score >= ST(c)->score_limit) {
+            c->g.s_cleared = 1;
+            session_end_turn(c, 0);
+        }
+    }
     return c->unsup ? 1 : 0;
 }
 
@@ -2495,7 +2811,8 @@ GK_FN int legal_actions(Core *c, int32_t *out) {
     if (c->R->synchro) for (int i = 0; i < zlen(c, Z_FUSED); i++) refresh_card(c, zget(c, Z_FUSED, i));
     c->unsup = prev_unsup; c->unsup_info = prev_info;
     for (int i = 0; i < zlen(c, Z_HAND); i++) if (can_play(c, zget(c, Z_HAND, i))) out[n++] = (0 << 8) | i;
-    for (int i = 0; i < c->g.n_drinks; i++) out[n++] = (1 << 8) | i;
+    for (int i = 0; i < c->g.n_drinks; i++)
+        if (!((c->reserved_drinks >> i) & 1u)) out[n++] = (1 << 8) | i;
     out[n++] = 2 << 8;
     return n;
 }
@@ -2516,6 +2833,12 @@ GK_FN void core_import(Core *c, const GkmsState *g, const MasterDesc *M, const R
     memset(c->grow_reg_at, 0xFF, sizeof(c->grow_reg_at));
     rebuild_tes_index(c);
     c->resolved_valid = {};
+    c->played_slots = {};
+    c->missing_consumption_turn = -1;
+    c->lesson_step_type = 0;
+    c->battle_cap = 0;
+    c->reserved_drinks = 0;
+    c->pool_blocked = nullptr;
     c->install_origin = -1; c->target_card = -1; c->indirect_depth = 0; c->permil_depth = 0; c->card_own_depth = 0; c->running_tes = -1;
     c->trigger_commands_enabled = 1; c->live_hand_valid = 0; c->playing_resolved = 0;
     c->support_rolls_off = 0;

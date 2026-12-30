@@ -6,6 +6,7 @@ Ver1.2 Aufbruch
 
 | 目录 | 内容 |
 |---|---|
+| [solver/](solver/README.md) | 共享局面求解、条件搜索、主表制包与离线验证 |
 | `GakumasCLI/` | 考试引擎、C++ 原生核心 |
 | `GKMSPS/` | 培育模拟器 |
 | `GKMSUINet/` | 出牌网络 |

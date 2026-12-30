@@ -112,6 +112,11 @@ struct SearchResult {
 typedef double (*clock_fn)(void);
 
 struct Search {
+    void (*observe)(void *, Completion *, const Core *);
+    int (*opening)(void *, const Completion *, const Core *, const uint16_t *, int, int);
+    void *observer;
+    Core pick_node;
+    BindLog pick_log;
     const Core *root;
     const SearchParams *P;
     const PriorTable *prior;
@@ -221,7 +226,7 @@ GK_FN int choices(Search *s, Core *c, int biased, uint16_t *acts, TraceStep *ts)
         for (int i = 0; i < m; i++) if (keep[i]) acts[w++] = acts[i];
         m = w;
     }
-    static int drink_macro = -1;
+    static thread_local int drink_macro = -1;
     if (drink_macro < 0) { const char *e = getenv("GKMS_NATIVE_DRINK_MACRO"); drink_macro = (e && e[0] == '1'); }
     if (drink_macro && !s->rules) {
         int plays = 0;
@@ -247,44 +252,67 @@ GK_FN int choices(Search *s, Core *c, int biased, uint16_t *acts, TraceStep *ts)
         }
         if (fits) { for (int i = 0; i < mo; i++) acts[i] = out[i]; m = mo; }
     }
-    static int select_search = -1;
+    static thread_local int select_search = -1;
     if (select_search < 0) { const char *e = getenv("GKMS_NATIVE_SELECT_SEARCH"); select_search = (e && e[0] == '1'); }
-    if (select_search && !s->rules) {
-        int m0 = m;
-        for (int i = 0; i < m0; i++) {
-            int kind = acts[i] >> 8, idx = acts[i] & 0xFF;
-            if ((kind != 0 && kind != 2) || idx >= 16) continue;
-            int picks = 0;
-            if (kind == 0) {
-                int32_t di = BY(c, 5, c->g.drinks[idx]);
-                if (di >= 0) {
-                    const DrinkRow *dr = &c->M->drinks[di];
-                    for (int k = 0; k < dr->n_eff && !picks; k++) {
-                        Eff e; if (eff_load(c, P32(c, dr->eff_off)[k], &e) && e.pick_range_type == 1) picks = 1;
-                    }
-                }
-            } else {
-                const Resolved *r = &c->res[zget(c, Z_HAND, idx)];
-                for (int k = 0; k < r->n_play && !picks; k++) {
-                    Eff e; if (eff_load(c, r->play[k].effect, &e) && e.pick_range_type == 1) picks = 1;
-                }
-            }
-            if (!picks) continue;
-            for (int rank = 1; rank <= 2 && m < S_MAXA; rank++)
-                acts[m++] = acode(4, ((kind == 2) << 7) | (idx << 3) | rank);
-        }
+    int held = 0;
+    // The two native trees differ on held triggers when rules are present.
+    // Include them in either mode, using only the actions rt_filter kept.
+    if (s->P->pick_variants > 0 && (select_search || s->rules)) {
+        held = held_select_trigger(c);
     }
     // Expand *only* already-filtered plays. Do not reintroduce a forbidden drink.
     if (s->P->pick_variants > 0 && (!select_search || s->rules) && held_select_trigger(c)) {
-        int hand = zlen(c, Z_HAND), m0 = m;
-        int ranks = s->P->pick_variants < 7 ? s->P->pick_variants : 7;
-        if (ranks > hand - 2) ranks = hand - 2;
-        for (int rank = 1; rank <= ranks; rank++)
-            for (int i = 0; i < m0 && m < S_MAXA; i++) {
-                int kind = acts[i] >> 8, idx = acts[i] & 0xFF;
-                if (kind != 2 || idx >= 16) continue;
-                acts[m++] = acode(4, (1 << 7) | (idx << 3) | rank);
+        held = 1;
+    }
+    const int ranks = s->P->pick_variants > 0 ? (int)imin(7, s->P->pick_variants) : (select_search ? 2 : 0);
+    if (ranks && m < S_MAXA && !ST(c)->select_index_queue.n) {
+        const int base = m;
+        int variants[S_MAXA] = {}, max_rank = 0;
+        for (int i = 0; i < base; ++i) {
+            int kind = acts[i] >> 8, idx = acts[i] & 255;
+            if ((kind != 0 && kind != 2) || idx >= 16) continue;
+            int direct = 0;
+            if (kind == 0) {
+                int di = BY(c, 5, c->g.drinks[idx]);
+                if (di < 0) continue;
+                const DrinkRow *d = &c->M->drinks[di];
+                for (int j = 0; j < d->n_eff && !direct; ++j) {
+                    const Eff *e = eff_ptr(c, P32(c, d->eff_off)[j]);
+                    direct = e && e->pick_range_type == 1 && e->pick_max == 1;
+                }
+            } else {
+                const Resolved *r = &c->res[zget(c, Z_HAND, idx)];
+                for (int j = 0; j < r->n_play && !direct; ++j) {
+                    const Eff *e = eff_ptr(c, r->play[j].effect);
+                    direct = e && e->pick_range_type == 1 && e->pick_max == 1;
+                }
             }
+            if (direct) {
+                // The actual modal depends on earlier effects, capacity and
+                // trigger conditions. Probe a copy without advancing live RNG.
+                Core *probe = &s->pick_node;
+                core_copy(probe, c);
+                BindLog *log = &s->pick_log;
+                log->n_events = log->n_selects = log->overflow = 0;
+                probe->blog = log;
+                if (session_step(probe, kind == 2 ? 0 : 1, idx) || log->overflow || !log->n_selects) continue;
+                const BindSelect *pick = &log->selects[0];
+                if (pick->n_picked != 1 || pick->pick_max != 1 || pick->n_cand < 2) continue;
+                variants[i] = (int)imin(ranks, pick->n_cand - 1);
+            } else if (held && kind == 2) {
+                variants[i] = (int)imin(ranks, zlen(c, Z_HAND) - 2);
+            }
+            if (variants[i] > max_rank) max_rank = variants[i];
+        }
+        // Rank zero is the existing greedy action. Give each opening a
+        // second choice before spending another slot on any third choice.
+        for (int rank = 1; rank <= max_rank && m < S_MAXA; ++rank) {
+            for (int i = 0; i < base && m < S_MAXA; ++i) {
+                if (rank > variants[i]) continue;
+                const int play = (acts[i] >> 8) == 2;
+                acts[m++] = acode(4, (play << 7) | ((acts[i] & 255) << 3) | rank);
+            }
+        }
     }
     int preferred=-1;
     if (preferred_all != -2) preferred = preferred_all;
@@ -305,7 +333,7 @@ GK_FN int choices(Search *s, Core *c, int biased, uint16_t *acts, TraceStep *ts)
     int64_t phase = (c->g.s_turn - 1) * 4 / (c->R->limit_turn > 1 ? c->R->limit_turn : 1);
     if (phase > 3) phase = 3;
     const PriorTable *pr = s->prior;
-    static int drink_key_mode = -1;
+    static thread_local int drink_key_mode = -1;
     if (drink_key_mode < 0) {
         const char *e = getenv("GKMS_NATIVE_DRINK_KEY");
         drink_key_mode = !e ? 1 : (e[0] == 'p' ? 0 : (e[0] == 'h' ? 2 : (e[0] == 'm' ? 3 : 1)));
@@ -475,6 +503,7 @@ GK_FN int playout(Search *s, const double *pol, int greedy) {
             chosen = m - 1;
             for (int i = 0; i < m; i++) { total += probs[i]; if (draw < total) { chosen = i; break; } }
         }
+        if (!greedy && r->n < 2 && s->opening) chosen = s->opening(s->observer, r, c, acts, m, chosen);
         ts->chosen = chosen;
         int kind = acts[chosen] >> 8, idx = acts[chosen] & 0xFF;
         uint16_t taken = acts[chosen];
@@ -531,6 +560,7 @@ GK_FN int playout(Search *s, const double *pol, int greedy) {
         r->score -= rt_penalty(s->rules, &s->rs);
         r->major = rt_major(s->rules, &s->rs, c);
     }
+    if (s->observe) s->observe(s->observer, r, c);
     commit(s, r);
     return 1;
 }

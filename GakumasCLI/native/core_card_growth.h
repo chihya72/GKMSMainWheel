@@ -87,8 +87,11 @@ GK_FN void card_enchant_fire(Core *c, int slot, const CardEnchantRow *spec, int 
     if (this_play && slot == ST(c)->playing_card && c->playing_resolved) {
         for (int i = 0; i < spec->n_grow; i++) {
             int gi = BY(c, 6, ids[i]);
-            if (gi >= 0 && c->M->grows[gi].type == 1)
-                c->playing_resolved->lesson_add += c->M->grows[gi].value;
+            if (gi >= 0) {
+                const GrowRow *g = &c->M->grows[gi];
+                if (g->type == 1 || g->type == 2)
+                    c->playing_resolved->lesson_add += g->type == 1 ? g->value : -g->value;
+            }
         }
     }
 }
@@ -174,12 +177,15 @@ GK_FN void card_enchant_after_play(Core *c, const CardView *pc) {
     }
 }
 
-GK_FN int64_t stance_count_base(Core *c, int slot, int direct) {
+// Phase 35 is local to the card. New cards start at zero and DeepCopy carries
+// the existing counter, irrespective of the generated instance number.
+GK_FN int64_t card_stance_phase(Core *c, int slot, int direct) {
     Card *cd = &c->g.cards[slot];
-    if (!cd->number.g) return 0;
-    if (!cd->has_stance_count_base) {
+    if (!cd->has_stance_count_base && !cd->number.g)
+        return 2 * ST(c)->direct_stance_change_count; // old snapshot without local progress
+    if (direct) {
         cd->has_stance_count_base = 1;
-        cd->stance_count_base = ST(c)->direct_stance_change_count - (direct ? 1 : 0);
+        cd->stance_count_base += 2;
     }
     return cd->stance_count_base;
 }
@@ -197,8 +203,8 @@ GK_FN void card_enchant_on_stance_change(Core *c, int new_type, int direct) {
         if (trig_has_phase(c, t, 35)) {
             int64_t interval = t->n_pval ? P64(c, t->pval_off)[0] : 1;
             if (!interval) interval = 1;
-            const int64_t count = ST(c)->direct_stance_change_count - stance_count_base(c, slot, direct);
-            fire = direct && count > 0 && (2 * count) % interval == 0;
+            const int64_t count = card_stance_phase(c, slot, direct);
+            fire = direct && count > 0 && count % interval == 0;
         } else {
             fire = spec->stance > 0 && spec->stance == new_type && (direct || new_type == GK_STANCE_FULL_POWER);
         }
@@ -219,8 +225,8 @@ GK_FN void card_enchant_on_stance_change(Core *c, int new_type, int direct) {
     }
     int64_t interval = t->n_pval ? P64(c, t->pval_off)[0] : 1;
     if (!interval) interval = 1;
-    const int64_t count = ST(c)->direct_stance_change_count - stance_count_base(c, playing, direct);
-    if (count > 0 && (2 * count) % interval == 0) card_enchant_fire(c, playing, spec, 0);
+    const int64_t count = card_stance_phase(c, playing, direct);
+    if (count > 0 && count % interval == 0) card_enchant_fire(c, playing, spec, 0);
 }
 
 // the card being played grows for its later plays.
@@ -254,6 +260,43 @@ GK_FN void card_enchant_on_status_change(Core *c, int effect_type) {
         if (c->unsup) return;
     }
     if (playing >= 0 && !seen) status_change_enchant(c, playing, effect_type);
+}
+
+// ExamEffectUtility.IsValidCardGrowEffect (3.7.3) uses distinct tests for
+// the amount on the score icon and the number of scoring hits.
+GK_FN int matches_grow_effect(int grow, int type) {
+    if (grow == 1 || grow == 2)
+        return type == 1 || type == 23 || type == 52 || type == 56 || type == 118 ||
+               type == 132 || type == 147 || type == 183 || type == 184 || type == 185;
+    if (grow == 3 || grow == 4) {
+        switch (type) {
+        case 1: case 19: case 23: case 29: case 52: case 56: case 118: case 124: case 125:
+        case 131: case 132: case 142: case 144: case 147: case 163: case 164: case 165:
+        case 183: case 184: case 185: case 186: case 216: case 240: return 1;
+        default: return 0;
+        }
+    }
+    if (grow == 5 || grow == 6)
+        return type == 3 || type == 133 || type == 143 || type == 161;
+    const int value_type = grow_to_effect_type(grow == 8 ? 7 : grow);
+    return type == (value_type ? value_type : grow_to_effect_turn(grow));
+}
+
+// Validate each growth independently against the card before the grant.
+// No stamina-cost modifier can target a status cost or vice versa.
+GK_FN int card_accepts_grow(const Core *c, const Resolved *card, int grow) {
+    const CardRow *row = rrow(c, card);
+    if (grow >= 12 && grow <= 15)
+        return !row->cost_type && ((grow >= 14) == (row->has_force && row->force > 0));
+    int sign = 0;
+    const int cost = (grow == 48 || grow == 49) ? 5 : grow_to_status_cost(grow, &sign);
+    if (cost) return row->cost_type == cost;
+    if (!(grow >= 1 && grow <= 8) && !grow_to_effect_type(grow) && !grow_to_effect_turn(grow)) return 1;
+    for (int k = 0; k < card->n_play; k++) {
+        const Eff *effect = eff_ptr(c, card->play[k].effect);
+        if (effect && matches_grow_effect(grow, effect->type)) return 1;
+    }
+    return 0;
 }
 
 GK_FN void apply_card_grow(Core *c, const Eff *e) {
@@ -308,16 +351,9 @@ GK_FN void apply_card_grow(Core *c, const Eff *e) {
             int32_t sid = P32(c, e->grow_off)[j];
             int gi = BY(c, 6, sid);
             int gt = gi < 0 ? 0 : c->M->grows[gi].type;
-            if (gt == 50 || gt == 51 || gt == 52 || gt == 5 || gt == 22) {
-                const Resolved *card = refresh_card(c, slot);
-                if (c->unsup || !card) return;
-                int found = 0, target = grow_to_effect_type(gt);
-                for (int k = 0; k < card->n_play; k++) {
-                    const Eff *effect = eff_ptr(c, card->play[k].effect);
-                    if (effect && effect->type == target) found = 1;
-                }
-                if (!found) continue;
-            }
+            const Resolved *card = refresh_card(c, slot);
+            if (c->unsup || !card) return;
+            if (!card_accepts_grow(c, card, gt)) continue;
             if (ng >= GKMS_MAX_GROWS) UNSUP_RET(c, 156, );
             ids[ng++] = sid;
         }

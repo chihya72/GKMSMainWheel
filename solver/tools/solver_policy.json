@@ -1,0 +1,9 @@
+{
+  "strategies": [
+    { "mode": "Tower", "retries": 4, "passes": [
+      { "picks": 4, "iterations": 8, "ifBehind": { "picks": 4, "iterations": 8 } }
+    ] },
+    { "mode": "*", "passes": [ { "iterations": 8, "picks": 4 } ] }
+  ],
+  "aliases": {}
+}

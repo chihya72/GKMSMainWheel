@@ -113,6 +113,7 @@ typedef struct TES {
     uint8_t skip_play_count_once;
     uint8_t skip_card_played_once;
     uint8_t has_interval44;
+    uint8_t is_encore;  // Uses existing alignment padding before interval44_count.
     int64_t interval44_count;
     int64_t interval53_count;
     int64_t interval52_count;
