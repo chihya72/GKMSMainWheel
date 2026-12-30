@@ -1,5 +1,7 @@
 # GKMSMainWheel
 
+**[Wheel 插件使用图解](README_CN.md)** · [下载三端插件](https://github.com/chihya72/GKMSMainWheel/releases/latest)
+
 学園アイドルマスター 的考试引擎与原生核心、培育模拟器、出牌网络。
 
 Ver1.2 Aufbruch
