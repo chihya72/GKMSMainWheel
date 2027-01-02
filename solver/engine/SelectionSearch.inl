@@ -148,14 +148,14 @@ struct SelectionTrace : BindLog {
     }
 };
 static bool visitSelections(const Core& root,int kind,int index,int limit,
-        const std::function<bool()>& current,const std::function<void(const Core&,const BindLog&)>& visit){
+        const std::function<bool()>& current,const std::function<void(const Core&,const SelectionTrace&)>& visit){
     if(root.g.st.select_index_queue.n||root.g.s_finished)return false;
     auto child=std::make_unique<Core>();
     auto log=std::make_unique<SelectionTrace>();
     bool complete=true;
     do{
         if(limit--<=0||!current())return false;
-        *child=root;
+        core_copy(child.get(),&root);
         child->blog=log.get();
         child->select_cb=&SelectionTrace::select;
         log->begin();

@@ -91,6 +91,41 @@ inline Json CheckTimers(const Json& data,Json& tests){
         }
     };
 
+    Position base(data.at("rows").at(0));
+    scenario("HIF opening memory",1,Json::array(),[&](Core* c,ExamStateP& s,auto expect,auto,auto){
+        const auto& db=base.db;
+        const int wrapper=db.id("enchant-p_ef-hif_memory-p_card-02-men-2_052-enc02");
+        const int target=db.id("enchant-p_ef-hif_memory-p_card-02-men-2_052-enc01");
+        const int lesson=db.id(timer21);
+        if(wrapper<0||target<0||lesson<0)throw Error("Missing opening enchant");
+        const auto origin=c->install_origin;
+        s.turn=0;
+        s.pending_installs[s.n_pending_installs++]=lesson;
+        s.pending_installs[s.n_pending_installs++]=wrapper;
+        OpenDesc opening{};
+        open_statuses(c,&opening);
+        expect("ordinary bonus still deferred",s.n_pending_installs,1);
+        expect("ordinary bonus order",s.pending_installs[0],lesson);
+        expect("only wrapper installed",s.n_tes,1);
+        expect("origin restored",c->install_origin,origin);
+        if(s.n_tes!=1)return;
+        expect("turn zero timer",s.tes[0].interval22_origin,0);
+        expect("not spent before deal",s.tes[0].spent_total,0);
+        s.turn=1;s._in_turn_start=1;
+        session_after_deal(c,1);
+        expect("pending consumed",s.n_pending_installs,0);
+        expect("wrapper fired once",s.tes[0].spent_total,1);
+        expect("card trigger active",s.n_tes,3);
+        if(s.n_tes!=3)return;
+        expect("ordinary timer still waiting",s.tes[1].spent_total,0);
+        expect("granted status",s.tes[2].enchant_id,target);
+        expect("memory source",s.tes[2].origin,c->M->sid_memory);
+        expect("card trigger unused",s.tes[2].spent_total,0);
+        int16_t selected[MAX_SEL]{};
+        expect("only ordinary timer due next turn",select_triggers(c,21,nullptr,2,selected),1);
+        expect("no duplicate memory grant",selected[0],1);
+    });
+
     auto everyThird=status(interval22,2);
     everyThird["phaseCounts"]={{"22",0}};
     scenario("21 and 22",3,Json::array({status(timer21,0),everyThird}),
@@ -340,7 +375,6 @@ inline Json CheckTimers(const Json& data,Json& tests){
     // Test timing independent of card availability. The scenarios above
     // additionally exercise dispatch, simultaneous effects and expiration.
     const auto& cfg=data.at("config");
-    Position base(data.at("rows").at(0));
     auto tmp=std::make_unique<Core>();
     auto testRow=[&](const char* table,const string& id,const char* what,int64_t actual,int64_t expected){
         tests.push_back({{"case","Timers "+id+" "+what},{"table",table},{"id",id},

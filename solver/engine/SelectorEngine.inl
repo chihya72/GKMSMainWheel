@@ -285,13 +285,14 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
     do{
         if(!current())return;
         if(nowSec()>=collectUntil){limited=true;break;}
-        *p.core=*root;trace->begin();
+        core_copy(p.core.get(),root.get());trace->begin();
         Json group;
         if(resumeSelector(p,cmd,*trace,low,high,group)){
             auto prefix=trace->path;prefix.kept=trace->depth;
             choices.push_back({prefix,{},bool(p.core->g.s_finished)});
         }
     }while(trace->advance(--remaining));
+    limited|=trace->truncated;
     if(choices.empty())throw Error("候选牌或操作与模拟不符");
     const auto& profile=p.db.profile(p.row);
     auto rules=std::make_unique<RuleTable>();
@@ -304,25 +305,44 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
     activeRequest=&current;
     RouteValue best;
     Json winner,shown;
-    int checked=0;
+    // An already visible recommendation may have had much longer to search.
+    // Treat it as a comparison floor only. Never import its score as a new
+    // completion or pass its old continuation off as a replay of this dialog.
+    const auto& baseline=field(row,"selectorBaseline");
+    const auto& floor=field(baseline,"priorityKey");
+    const bool compare=baseline.is_object();
+    const bool comparable=compare&&field(baseline,"conditionRevision")==p.conditions.revision&&
+        floor.is_array()&&floor.size()==3&&floor[0].is_number_integer()&&
+        floor[1].is_number_integer()&&floor[2].is_number_integer()&&floor[1]>=0&&
+        p.directLow==p.directHigh&&warning.empty();
+    int checked=0,revisions=0,attempts=0;
+    int64_t rollouts=0;
     std::shared_ptr<Plan> plan;
     auto consider=[&](size_t index,RouteValue v,Plan* next,const Json& group){
         auto& choice=choices[index];
         if(choice.best.score<0)++checked;
         if(choice.best.score<0||v.beats(choice.best))choice.best=v;
-        // A visible pick, including an explicit skip, is a commitment.
-        // Only improve its continuation; never point at a different card.
-        if(shown.is_object()&&group!=shown)return;
+        // All candidates compete throughout the search, including after
+        // publication. Only a fully replayed, strictly better plan can win.
         if(best.score>=0&&!v.beats(best))return;
         best=v;winner=group;
         plan=next?std::make_shared<Plan>(std::move(*next)):nullptr;
     };
     auto publish=[&](bool done){
         if(!current()||best.score<0||best.major>0)return;
+        const Json priority={-best.major,best.score,best.minor};
+        if(compare){
+            if(!done)return;
+            if(!comparable||!(priority>floor)){
+                send(Json{{"retained",true},{"final",true},{"progress","保留原建议"}});
+                return;
+            }
+        }
         auto& group=winner;
         const bool partial=!warning.empty()||limited||trace->truncated||checked<int(choices.size());
         const string progress=done?(partial?"部分试算":"已比较"):"比较中";
-        if(!done&&shown==group)return;
+        if(!done&&(shown==group||checked<int(choices.size())))return;
+        if(shown.is_object()&&shown!=group)++revisions;
         shown=group;
         {
             auto& slot=selectorPlanSlot();
@@ -331,6 +351,8 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
             slot.data=p.release;slot.revision=p.conditions.revision;slot.plan=plan;
         }
         send(Json{{"source",cmd.source},{"progress",progress},{"group",group},{"score",best.score},
+                  {"priorityKey",priority},{"revision",revisions+1},{"final",done},
+                  {"attempts",attempts},{"rollouts",rollouts},{"revisions",revisions},
                   {"note",warning},{"tested",checked},{"choices",choices.size()},{"limited",partial}});
     };
     // Rebuild each legal answer from the same settled position.
@@ -338,24 +360,49 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
     for(size_t i=0;i<choices.size();++i)order.push_back(i);
     auto attempt=std::make_unique<SelectionTrace>();
     for(int pass=0;current()&&nowSec()<end&&!order.empty();++pass){
-        const double slice=std::min(pass==0?.018:.12,std::max(.001,(end-nowSec())*.7/order.size()));
+        // Two equal sweeps. Then give the leaders longer trials, reserving
+        // slots for challengers so an unlucky first seed never eliminates a pick.
+        const size_t count=pass<2?order.size():std::min<size_t>(6,order.size());
+        // On a short clock avoid spending nearly all remaining time on a
+        // single seed after the first two sweeps.
+        const double slice=std::min(pass==0?.008:pass==1?.018:std::min(.10,budget*.025),
+                                    (end-nowSec())*.8/count);
         Method method;
         if(!profile.passes.empty())method=profile.passes[size_t(pass)%profile.passes.size()].normal;
-        double refresh=nowSec()+.18;
-        for(size_t index:order){
-            if(nowSec()>=refresh){publish(false);refresh=nowSec()+.25;}
+        for(size_t j=0;j<count;++j){
+            const auto index=order[pass>=2&&j>=4?4+(2*(pass-2)+j-4)%(order.size()-4):j];
             if(!current())return;
             if(nowSec()>=end)break;
             auto& choice=choices[index];
-            *p.core=*root;
+            ++attempts;
+            core_copy(p.core.get(),root.get());
             attempt->begin();attempt->path=choice.prefix;
             Json group;
             if(!resumeSelector(p,cmd,*attempt,low,high,group))continue;
             if(p.core->g.s_finished){consider(index,p.tops.value(*p.core),nullptr,group);continue;}
+            auto verify=[&](const Route& path,RouteValue value){
+                if(!current()||path.empty()||value.score<0||
+                   (choice.best.score>=0&&!value.beats(choice.best)))return;
+                Plan candidate;
+                const auto result=replay(p,path,keep,&candidate);
+                if(!result.is_object()||num(result,"score")!=value.score)return;
+                candidate.forecast=value.score;
+                consider(index,candidate.quality,&candidate,group);
+            };
+            const double finish=std::min(end,nowSec()+slice);
+            // After broad coverage, compare setup and scoring lines from the
+            // actual post-pick hand. Charge this work to the same time slice.
+            if(pass==2&&slice>.006){
+                HybridStats stats;
+                const auto until=std::min(finish,nowSec()+std::min(.018,slice*.4));
+                beamSearch(p,keep,10,stats,[&]{return current()&&nowSec()<until;},verify);
+            }
+            if(!current())return;
+            if(nowSec()>=finish)continue;
             SearchParams options{};
             options.variant=method.variant==3?(p.core->M==&p.db.refine?1:2):method.variant;
             options.seed=182+104729LL*(1+pass);
-            options.transitions=-1;options.deadline=std::max(.0001,std::min(slice,end-nowSec()));
+            options.transitions=-1;options.deadline=std::max(.0001,finish-nowSec());
             options.levels=method.levels?method.levels:2;
             options.iterations=method.iterations;options.stabilization=method.stabilize;
             options.repetition_limit=method.repeat;options.persist_policy=1;
@@ -368,15 +415,9 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
             search->observer=trial.get();search->now=searchClock;search->started=nowSec();
             if(rules->n)search->rules=rules.get();
             policy_search_native(search.get());
-            for(const auto& [key,bucket]:trial->moves)for(const auto& entry:bucket.best){
-                if(!current())return;
-                if(entry.score<0||entry.path.empty()||(choice.best.score>=0&&!entry.beats(choice.best)))continue;
-                Plan candidate;
-                const auto result=replay(p,entry.path,keep,&candidate);
-                if(!result.is_object()||num(result,"score")!=entry.score)continue;
-                candidate.forecast=entry.score;const auto value=candidate.quality;
-                consider(index,value,&candidate,group);
-            }
+            rollouts+=trial->result.rollouts;
+            for(const auto& [key,bucket]:trial->moves)
+                for(const auto& entry:bucket.best)verify(entry.path,entry);
         }
         if(!current())return;
         order.erase(std::remove_if(order.begin(),order.end(),[&](size_t i){return choices[i].finished;}),order.end());
@@ -384,8 +425,9 @@ static void SolveSelector(const Json& row,int low,int high,const std::function<b
         std::stable_sort(order.begin(),order.end(),[&](size_t x,size_t y){
             return choices[x].best.beats(choices[y].best);
         });
-        if(pass>0&&order.size()>4)order.resize((order.size()+1)/2);
-        publish(false);
+        // Show one provisional answer after coverage and one definitive
+        // recommendation at the deadline. Never cycle cards mid-sweep.
+        if(!shown.is_object())publish(false);
     }
     if(!current())return;
     if(best.score<0)throw Error("未找到可核验的完整路线");

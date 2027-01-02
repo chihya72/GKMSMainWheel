@@ -55,15 +55,34 @@ def compile_probe(folder, *, exported=None, core=CORE, integration=None):
         code = "#define SOLVER_RELEASE_REPLAY 1\n" + code
         if "goalMode.load()" not in code:
             code = "#define SOLVER_LEGACY_REPLAY 1\n" + code
-    changes = {
-        "current()&&nowSec()<end": "current()&&run<2",
-        "nowSec()>=until": "false",  # bound the offline endgame by nodes alone
-        "options.transitions=-1;options.deadline=std::min(slice,std::max(0.,end-nowSec()));":
-            "options.transitions=5000;options.deadline=-1;",
-        "options.deadline>=1?3:2": "run?3:2",
-    }
-    if exported and "nowSec()>=until" not in code:
-        del changes["nowSec()>=until"]
+    changes = {"options.deadline>=1?3:2": "run?3:2"}
+    if '#include "HybridSearch.inl"' in code:
+        # Keep the two 5,000-transition root passes. Measure the new pick
+        # and suffix slices in the same units, without depending on machine
+        # speed. This clock is local to the probe's Solve, never the plugin.
+        changes.update({
+            "const double started=nowSec();":
+                "double probeTime=0; auto nowSec=[&]{return probeTime;}; const double started=nowSec();",
+            "for(int run=0;current()&&nowSec()<end;++run)":
+                "for(int run=0;run<2&&current()&&nowSec()<end;++run)",
+            "options.transitions=-1;options.deadline=std::min(slice,remaining);":
+                "options.transitions=5000;options.deadline=-1;",
+            "opts.deadline=std::max(0.,until-nowSec());":
+                "opts.transitions=std::max(1,int(10000*(until-nowSec())));opts.deadline=-1;",
+            "policy_search_native(s.get());":
+                "policy_search_native(s.get());"
+                "if(subtree)probeTime+=std::max<int64_t>(1,trial->result.expansions)/10000.;",
+        })
+    else:
+        # Archived exports still use the single search loop.
+        changes.update({
+            "current()&&nowSec()<end": "current()&&run<2",
+            "options.transitions=-1;options.deadline=std::min(slice,std::max(0.,end-nowSec()));":
+                "options.transitions=5000;options.deadline=-1;",
+        })
+        if not exported or "nowSec()>=until" in code:
+            changes["nowSec()>=until"] = "false"  # endgame bounded by nodes
+
     if "skip_failed_greedy" not in (native / "core_search.h").read_text("utf8"):
         changes["options.skip_failed_greedy=skipGreedy;"] = ""
     for before, after in changes.items():

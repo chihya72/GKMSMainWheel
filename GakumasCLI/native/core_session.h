@@ -2108,8 +2108,20 @@ GK_BIND void bind_turn_start(Core *c, int64_t turn) {
     for (int i = 0; i < b->ts_hand_n; i++) b->ts_hand[i] = c->g.cards[zget(c, Z_HAND, i)].produce_card_id;
 }
 
-// exam.py load_start_statuses for the opening of a fresh state -- the status reset is a no-op there (measured on the
-// fixtures), so only the rows run; the P items' TriggerEffect is all an opening holds
+// HIF memory abilities wrap a card trigger in a turn-one timer that grants
+// a status enchant. Ordinary lesson bonuses and later timers stay deferred.
+GK_FN int opening_memory_timer(const Core *c, int32_t id) {
+    const EnchantRow *en = ench_row(c, id);
+    if (!en || en->n_eff != 1) return 0;
+    const TriggerRow *tr = trig_row(c, en->trigger);
+    if (!tr || tr->n_phase != 1 || !trig_has_phase(c, tr, 21) ||
+        tr->n_pval != 1 || P64(c, tr->pval_off)[0] != 1) return 0;
+    const Eff *grant = eff_ptr(c, P32(c, en->eff_off)[0]);
+    return grant && grant->type == 22 && grant->enchant >= 0;
+}
+
+// Only a fresh exam passes an OpenDesc. Restored hands already carry their
+// observed statuses and must not install these abilities again.
 GK_FN void open_statuses(Core *c, const OpenDesc *d) {
     for (int i = 0; i < d->n_status; i++) {
         const OpenStatus *s = &d->status[i];
@@ -2118,6 +2130,23 @@ GK_FN void open_statuses(Core *c, const OpenDesc *d) {
         install_trigger(c, s->sid, NONE, (d->once_per_turn >> i) & 1ull ? 1 : -1, s->a0 >= 0 ? s->a0 : NONE, 1, -1);
         if (c->unsup) return;
     }
+    // Register the wrapper at turn zero. The normal phase-21 selection
+    // will see age one after the deal and spend the trigger exactly once.
+    ExamStateP *st = ST(c);
+    int pending = 0;
+    for (int i = 0; i < st->n_pending_installs; ++i) {
+        const int32_t id = st->pending_installs[i];
+        if (!opening_memory_timer(c, id)) {
+            st->pending_installs[pending++] = id;
+            continue;
+        }
+        const int32_t outer = c->install_origin;
+        c->install_origin = c->M->sid_memory;
+        install_trigger(c, id, NONE, -1, NONE, 1, -1);
+        c->install_origin = outer;
+        if (c->unsup) return;
+    }
+    st->n_pending_installs = pending;
 }
 // deck.py calculate_audition_turn_parameter_types (the opening's turn-type schedule, drawn from the RNG)
 GK_FN void open_turn_types(Core *c, const OpenDesc *d) {

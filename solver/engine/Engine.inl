@@ -14,6 +14,7 @@
 #endif
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include "ExamSnapshot.hpp"
@@ -2171,6 +2172,7 @@ struct BatchResult {
         return next;
     }
 };
+#include "HybridSearch.inl"
 #include "SelectorEngine.inl"
 // Never import an earlier score. Only an entire legal suffix replayed against the
 // new observation is a candidate, including when a search was cancelled mid-turn.
@@ -2299,6 +2301,8 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
     Json costChange;
     int attempts=0,unsupported=0,firstLine=0,firstInfo=0;
     int selectionTrials=0,selectionLimited=0,selectionVerified=0;
+    HybridStats hybrid;
+    bool exhausted=false;
     auto detail=[&](){
         Json diagnostic{{"searchId",searchId},{"verified",verified},{"rejected",rejected},{"recovered",recovered},
             {"firstValidMs",int(firstValid*1000)},{"enumerated",enumerated},{"cacheHits",cacheHits},
@@ -2310,6 +2314,7 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
             {"used",p.core->g.d_n_turn_used_support_ids},{"items",field(row,"itemList").size()},
             {"supportGap",p.supportGap},{"itemGap",p.itemGap}};
         for(auto [id,n]:p.observedFires)diagnostic["rawFireCounts"][p.db.label(id)]=n;
+        hybrid.describe(diagnostic);
         diagnostic["conditions"]=p.tops.limits.describe();
         if(selectionLocked)diagnostic["selectionLocked"]=true;
         diagnostic["conditionMisses"]=misses;
@@ -2372,7 +2377,8 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
         best["conditionsVerified"]=!captureGap&&best.value("sameRoute",true);
         if(!last.before.empty()&&!last.before.front().picks.empty())
             best["detail"]["nextPicks"]=last.before.front().picks;
-        if(compareOpenings)best["priorityKey"]={-incumbent.major,incumbent.score,incumbent.minor};
+        if(compareOpenings||!field(best,"selectionGroups").empty())
+            best["priorityKey"]={-incumbent.major,incumbent.score,incumbent.minor};
         if(best.contains("mission"))best["detail"]["mission"]=best["mission"];
         if(tops){
             best["detail"]["tops"]=best["tops"];
@@ -2677,29 +2683,42 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
     if(!reached()&&p.core->g.st.turn+1>=p.rd.limit_turn+p.core->g.st.extra_turns){
         Route trail;
         struct Finish : RouteValue { Route tail; };
-        struct Cached { std::unique_ptr<GkmsState> state; SlotMask played; Finish finish; uint32_t reserved=0; };
-        std::vector<Cached> cache;
+        std::map<string,Finish> cache;
+        size_t cacheBytes=0;
         const int maxNodes=std::min(5000,600+budget*180);
         const double until=std::min(end,nowSec()+std::clamp(budget*.06,.12,.50));
         auto enumerate=[&](auto&& visit,Core& root,Finish& winner)->bool{
             if(!current()||reached()||++enumerated>maxNodes||trail.size()>12||nowSec()>=until)return false;
             if(root.g.s_finished){
-                const int before=verified;
+                const int before=verified,errors=rejected,failed=misses;
                 accept(trail,root.g.st.score);
+                if(!current()||errors!=rejected)return false;
+                if(verified==before){
+                    // A complete, replayable route outside the user's limits
+                    // only rules out this leaf. Its siblings may still qualify.
+                    if(!restricted||misses==failed)return false;
+                    ++hybrid.endgamePruned;
+                    return true;
+                }
                 static_cast<RouteValue&>(winner)=p.tops.value(root);
-                return verified>before;
+                return true;
             }
-            for(const auto& cached:cache){
-                if(cached.reserved!=root.reserved_drinks||std::memcmp(&cached.played,&root.played_slots,sizeof(SlotMask))||
-                   std::memcmp(cached.state.get(),&root.g,sizeof(GkmsState)))continue;
-                winner=cached.finish;
-                auto full=trail;
-                full.insert(full.end(),winner.tail.begin(),winner.tail.end());
-                const int before=verified;
-                accept(full,winner.score);
-                if(before==verified)return false;
-                ++cacheHits;return true;
+            // Different prefixes can diverge at an alternative trigger count,
+            // even if their nominal states agree. Evaluate those separately.
+            string key;
+            if(!uncertain)key=decisionKey(root);
+            if(auto it=cache.find(key);it!=cache.end()){
+                winner=it->second;
+                if(winner.score>=0){
+                    auto full=trail;
+                    full.insert(full.end(),winner.tail.begin(),winner.tail.end());
+                    const int before=verified;
+                    accept(full,winner.score);
+                    if(before==verified)return false;
+                }
+                ++cacheHits;++hybrid.mergedStates;return true;
             }
+            bool visited=false;
             int32_t actions[32]{};
             const int count=legal_actions(&root,actions);
             auto copy=std::make_unique<Core>();
@@ -2711,7 +2730,7 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
                 bool explicitPick=false;
                 for(int pick=-1;pick<variants;++pick){
                     if(pick>=0&&!explicitPick)break;
-                    *copy=root;copy->blog=trace.get();
+                    core_copy(copy.get(),&root);copy->blog=trace.get();
                     trace->n_selects=trace->n_events=trace->overflow=0;
                     uint16_t action=uint16_t(((kind==0?2:kind==1?0:1)<<8)|index);
                     auto& q=copy->g.st.select_index_queue;
@@ -2734,19 +2753,26 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
                     const bool ok=visit(visit,*copy,child);
                     trail.pop_back();
                     if(!ok)return false;
+                    visited=true;
                     if(child.beats(winner)){
                         winner=std::move(child);
                         winner.tail.insert(winner.tail.begin(),action);
                     }
                 }
             }
-            if(winner.score<0)return false;
-            if(cache.size()<8)cache.push_back({std::make_unique<GkmsState>(root.g),root.played_slots,winner,root.reserved_drinks});
+            if(!visited)return false;
+            if(!key.empty()&&cacheBytes+key.capacity()<=4u*1024*1024){
+                cacheBytes+=key.capacity();
+                cache.emplace(std::move(key),winner);
+            }
             return true;
         };
         auto root=std::make_unique<Core>(*p.core);
         Finish winner;
-        if(enumerate(enumerate,*root,winner)&&bestScore>=0){end=started;compared=true;best["endgameComplete"]=true;}
+        if(enumerate(enumerate,*root,winner)&&current()&&(bestScore>=0||(restricted&&misses))){
+            end=started;compared=true;exhausted=true;
+            if(bestScore>=0)best["endgameComplete"]=true;
+        }
     }
     double progress=started;
     if(reached())end=started;
@@ -2772,8 +2798,7 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
             };
         }
         trial->rotation=rotation;
-        trial->probes=probes;
-        trial->continuations=continuations;
+        if(!subtree){trial->probes=probes;trial->continuations=continuations;}
         if(compareOpenings){trial->tops=&p.tops;trial->openingTurn=subtree?subtree->g.st.turn:p.core->g.st.turn;}
         auto s=std::make_unique<Search>();
         s->P=&params;s->res=&trial->result;s->root=subtree?subtree:p.core.get();s->prior=&prior;
@@ -2789,51 +2814,91 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
         policy_search_native(s.get());
         return trial;
     };
-    // A complete trial is always replayed from the live observation, including
-    // the chosen instances. Only the continuation search starts at the child.
-    // This also works when the prompt is several plays after a drink.
-    auto searchPicks=[&](const Core& root,int kind,int index,Plan& prefix,double until){
-        const uint16_t action=acode(kind==0?2:kind==1?0:1,index);
-        prefix.path.push_back(action);
-        prefix.before.emplace_back(root,false);
-        const auto ready=[&](){return current()&&nowSec()<until;};
-        const auto tryGroup=[&](const Core& child,const BindLog& log){
-            ++selectionTrials;
-            auto& step=prefix.before.back();
-            step.picks.clear();step.pickEffects.clear();
-            for(int i=0;i<log.n_selects;++i)step.addGroup(log.selects[i]);
-            auto verify=[&](const Route& suffix,int64_t score){
-                Route route=prefix.path;
-                route.insert(route.end(),suffix.begin(),suffix.end());
-                const auto before=verified;
-                accept(route,score,nullptr,0,false,&prefix);
-                selectionVerified+=verified-before;
-                return before!=verified;
-            };
-            if(child.g.s_finished){verify({},child.g.st.score);return;}
-            SearchParams opts{};
-            const auto& pass=profile.passes;
-            const Method method=pass.empty()?Method{}:pass.front().normal;
-            opts.seed=182+104729LL*(1+batch%2000000000);
-            opts.variant=method.variant==3?(root.M==&p.db.refine?1:2):method.variant;
-            opts.levels=2;opts.iterations=method.iterations;opts.stabilization=method.stabilize;
-            opts.repetition_limit=method.repeat;opts.persist_policy=1;opts.pick_variants=std::max(1,method.picks);
-            opts.transitions=-1;
-            opts.deadline=std::max(0.,std::min({.040,budget*.0025,until-nowSec()}));
-            auto trial=explore(opts,0,&child);
-            rollouts+=trial->result.rollouts;
-            const auto key=BatchResult::key(prefix.path.front());
-            samples[key]+=trial->total;
-            std::vector<const BatchResult::Path*> paths;
-            for(const auto& [_,bucket]:trial->moves)
-                for(const auto& pick:bucket.best)if(pick.score>=0)paths.push_back(&pick);
-            std::stable_sort(paths.begin(),paths.end(),[](auto a,auto b){return a->beats(*b);});
-            for(auto path:paths){
-                if(!current())return;
-                if(verify(path->path,path->score)&&!uncertain)break;
-            }
+    // Search from a real decision boundary, but verify a proposed improvement
+    // against the entire observation, including every earlier selection.
+    auto refine=[&](const Core& child,const Plan& prefix,double until,int pass,bool selection){
+        RouteValue value;
+        auto verify=[&](const Route& suffix,RouteValue v){
+            Route route=prefix.path;
+            route.insert(route.end(),suffix.begin(),suffix.end());
+            const auto before=verified,failed=misses,errors=rejected;
+            accept(route,v.score,nullptr,0,false,&prefix);
+            if(selection)selectionVerified+=verified-before;
+            if(errors==rejected&&(verified>before||misses>failed)&&v.beats(value))value=v;
+            return before!=verified;
         };
-        if(!visitSelections(root,kind,index,INT32_MAX,ready,tryGroup))++selectionLimited;
+        if(!current()||nowSec()>=until)return value;
+        if(child.g.s_finished){verify({},p.tops.value(child));return value;}
+        SearchParams opts{};
+        const auto& methods=profile.passes;
+        const Method method=methods.empty()?Method{}:methods[size_t(pass)%methods.size()].normal;
+        opts.seed=182+104729LL*(1+(batch+pass)%2000000000);
+        opts.variant=method.variant==3?(child.M==&p.db.refine?1:2):method.variant;
+        opts.levels=pass%2?3:2;opts.iterations=method.iterations;opts.stabilization=method.stabilize;
+        opts.repetition_limit=method.repeat;opts.persist_policy=1;opts.pick_variants=std::max(1,method.picks);
+        opts.transitions=-1;
+        opts.deadline=std::max(0.,until-nowSec());
+        auto trial=explore(opts,pass,&child);
+        rollouts+=trial->result.rollouts;
+        samples[BatchResult::key(prefix.path.front())]+=trial->total;
+        std::vector<const BatchResult::Path*> paths;
+        for(const auto& [_,bucket]:trial->moves)
+            for(const auto& pick:bucket.best)if(pick.score>=0)paths.push_back(&pick);
+        std::stable_sort(paths.begin(),paths.end(),[](auto a,auto b){return a->beats(*b);});
+        for(auto path:paths){
+            if(!current()||nowSec()>=end)break;
+            if(verify(path->path,*path)&&!uncertain)break;
+            if(value.score>=0&&value.major>0)break;
+        }
+        return value;
+    };
+    auto searchPicks=[&](const Core& root,int kind,int index,Plan& prefix,double until){
+        prefix.path.push_back(acode(kind==0?2:kind==1?0:1,index));
+        prefix.before.emplace_back(root,false);
+        const auto ready=[&](){return current()&&!reached()&&nowSec()<until;};
+        auto runChoice=[&](const Core& child,const BindLog& log,int pass,double slice){
+            auto& step=prefix.before.back();
+            step.picks.clear();step.pickEffects.clear();step.branchable=false;
+            for(int i=0;i<log.n_selects;++i)step.addGroup(log.selects[i]);
+            return refine(child,prefix,std::min(until,nowSec()+slice),pass,true);
+        };
+        // Cover different instances and combinations before concentrating
+        // effort on promising continuations. Keep ordinals, not Core copies.
+        struct Pick { SelectionTrace::Prefix answers; RouteValue value; };
+        std::vector<Pick> frontier;
+        const double slice=std::min(.008,budget*.0009);
+        const auto tryGroup=[&](const Core& child,const SelectionTrace& log){
+            ++selectionTrials;
+            const auto value=runChoice(child,log,0,slice);
+            if(child.g.s_finished)return;
+            auto answers=log.path;answers.kept=log.depth;
+            auto at=std::find_if(frontier.begin(),frontier.end(),[&](const Pick& x){return value.beats(x.value);});
+            frontier.insert(at,{answers,value});
+            if(frontier.size()>8)frontier.pop_back();
+        };
+        const int cap=int((2u*1024*1024)/sizeof(SelectionTrace::Prefix));
+        if(!visitSelections(root,kind,index,cap,ready,tryGroup))++selectionLimited;
+        if(!frontier.empty()&&ready()){
+            auto child=std::make_unique<Core>();
+            auto log=std::make_unique<SelectionTrace>();
+            for(int pass=1;pass<=2&&ready();++pass){
+                const size_t count=std::min<size_t>(pass==1?4:2,frontier.size());
+                for(size_t i=0;i<count&&ready();++i){
+                    core_copy(child.get(),&root);
+                    log->begin();log->path=frontier[i].answers;
+                    child->blog=log.get();child->select_cb=&SelectionTrace::select;
+                    const int rc=session_step(child.get(),kind,index);
+                    child->blog=nullptr;child->select_cb=nullptr;
+                    if(rc||child->unsup||log->overflow||log->invalid||log->depth!=log->path.kept||
+                       log->n_selects!=log->depth)continue;
+                    const auto value=runChoice(*child,*log,pass,std::min(slice*pass*2,(until-nowSec())/(count-i)));
+                    if(value.beats(frontier[i].value))frontier[i].value=value;
+                }
+                std::stable_sort(frontier.begin(),frontier.end(),[](const Pick& a,const Pick& b){
+                    return a.value.beats(b.value);
+                });
+            }
+        }
         prefix.path.pop_back();
         prefix.before.pop_back();
     };
@@ -2850,7 +2915,9 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
     // Give later optional and multi-pick actions on the leading route a
     // bounded share of the same budget. Copy the prefix before publishing:
     // accepting an improved branch replaces last.
-    double futureTime=std::min(2.,budget*.16);
+    // On a short clock many later prompts can otherwise crowd out a
+    // fresh root search. The actual open dialog has its own full budget.
+    double futureTime=std::min(2.,budget*.09);
     auto improveLaterPicks=[&](){
         while(futureTime>0&&nowSec()<end&&current()){
             const auto& seed=bestScore>=0?last:nearPlan;
@@ -2869,6 +2936,44 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
             futureTime-=nowSec()-begin;
         }
     };
+    // Alternate short endgame repairs with wider re-searches. Rebuild the
+    // prefix from the current winner every time: a successful repair replaces
+    // last, and a merely promising but infeasible route never replaces it.
+    auto improveSuffix=[&](int run){
+        const auto& seed=bestScore>=0?last:nearPlan;
+        const auto n=seed.before.size();
+        if(n<4||seed.path.size()!=n||run>=6||nowSec()>=end)return;
+        const double until=std::min(end,nowSec()+std::min(.14,budget*.012));
+        const int fractions[]={65,35,80,50,20,60};
+        size_t cut=n*fractions[run]/100;
+        if(run==0||run==2){
+            int turns=run==0?3:2;
+            for(size_t i=n-1;i>0;--i){
+                if(seed.before[i].turn!=seed.before[i-1].turn&&--turns==1){cut=i;break;}
+            }
+        }
+        cut=std::clamp<size_t>(cut,1,n-2);
+        Plan prefix;
+        prefix.path.assign(seed.path.begin(),seed.path.begin()+cut);
+        prefix.before.assign(seed.before.begin(),seed.before.begin()+cut);
+        auto root=std::make_unique<Core>();
+        if(!replay(p,prefix.path,keep,nullptr,&seed,0,nullptr,nullptr,false,-1,nullptr,nullptr,root.get()).is_boolean()||
+           root->g.s_finished||nowSec()>=until)return;
+        ++hybrid.suffixSearches;
+        const auto before=incumbent;
+        refine(*root,prefix,until,run+1,false);
+        if(incumbent.beats(before))++hybrid.suffixWins;
+    };
+    if(turnsLeft>1&&!reached()&&current()&&nowSec()<end){
+        const auto until=std::min(end,nowSec()+std::min(.24,budget*.035));
+        auto ready=[&](){return current()&&!reached()&&nowSec()<until;};
+        beamSearch(p,keep,budget<=3?12:24,hybrid,ready,[&](const Route& path,RouteValue value){
+            if(!value.beats(incumbent)||(value.major>0&&!value.beats(nearQuality)))return;
+            const auto previous=incumbent;
+            accept(path,value.score);
+            if(incumbent.beats(previous))++hybrid.beamWins;
+        });
+    }
     for(int run=0;current()&&nowSec()<end;++run){
         SearchParams options{};
         options.seed=182+int64_t((batch*65537+run+1)%2000000000)*104729;
@@ -2882,7 +2987,13 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
         // the first depth-3 worker even on a sub-second slice.
         const double slice=method.ms?std::max(.05,method.ms/1000.):
             budget<=3?(run==0?.20:run==1?.35:.65):(run?1.2:0.35);
-        options.transitions=-1;options.deadline=std::min(slice,std::max(0.,end-nowSec()));
+        const auto remaining=std::max(0.,end-nowSec());
+        options.transitions=-1;options.deadline=std::min(slice,remaining);
+        if(!method.ms&&budget<=3&&turnsLeft>1&&run>=2&&remaining>=.55){
+            // Leave enough time for one more independently seeded restart
+            // with both workers, even after re-evaluating the best suffix.
+            options.deadline=std::min(options.deadline,remaining-.24);
+        }
         options.levels=method.levels?method.levels:(options.deadline>=1?3:2);
         if(budget<=3&&!method.levels&&run%2==0)options.levels=3;
         options.iterations=method.iterations;options.stabilization=method.stabilize;
@@ -2955,6 +3066,7 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
             }
         }
         if(!reached())improveLaterPicks();
+        if(current()&&!reached())improveSuffix(run);
         if(compareOpenings&&success){
             std::map<int,bool> openings;
             for(const auto& entry:plans){
@@ -2990,6 +3102,10 @@ void Solve(const Json& row,int seconds,bool keep,int64_t target,std::function<bo
             {"note",misses?"本次未找到符合条件的路线":"未找到可核验的完整路线"},
             {"closest",nearest},{"seconds",nowSec()-started},{"detail",detail()},
             {"warnings",p.warnings},{"incomplete",true}};
+        if(exhausted){
+            out["endgameComplete"]=true;out["stopReason"]="exhausted";
+            out["note"]="剩余路线均不符合条件";out["incomplete"]=captureGap;
+        }
         if(current())send(std::move(out));
         return;
     }

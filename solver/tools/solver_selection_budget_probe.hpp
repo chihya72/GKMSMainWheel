@@ -176,6 +176,51 @@ inline Json CheckSelectionBudget(const Json& data,Json& tests){
         expect("cancelled",visitSelections(*p.core,0,0,128,[&]{return calls<4;},record),0);
         expect("stopped promptly",calls,4);
     });
+    scenario("decision equivalence",[&]{
+        const auto row=snapshot(5);
+        Position p(row);
+        const auto key=decisionKey(*p.core);
+        auto c=std::make_unique<Core>();
+        core_copy(c.get(),p.core.get());
+        expect("copied state",decisionKey(*c)==key,1);
+        c->g.zone[Z_DECK][zlen(c.get(),Z_DECK)]=77;
+        expect("inactive slots",decisionKey(*c)==key,1);
+        ++c->g.rng;
+        expect("random stream",decisionKey(*c)!=key,1);
+        --c->g.rng;
+        std::swap(c->g.zone[Z_DECK][0],c->g.zone[Z_DECK][1]);
+        expect("ordered deck",decisionKey(*c)!=key,1);
+        core_copy(c.get(),p.core.get());c->reserved_drinks=1;
+        expect("reserved drinks",decisionKey(*c)!=key,1);
+        core_copy(c.get(),p.core.get());c->played_slots.word[0]^=1;
+        expect("per-instance plays",decisionKey(*c)!=key,1);
+        core_copy(c.get(),p.core.get());++c->g.st.score_vocal;
+        expect("score split",decisionKey(*c)!=key,1);
+        core_copy(c.get(),p.core.get());++c->g.st.stamina;
+        expect("stamina",decisionKey(*c)!=key,1);
+        core_copy(c.get(),p.core.get());++c->force_turn_end;
+        expect("turn end",decisionKey(*c)!=key,1);
+        int checks=0;
+        HybridStats stats;
+        beamSearch(p,false,8,stats,[&]{return ++checks<4;},[](const Route&,RouteValue){});
+        expect("cancelled beam",stats.beamLayers,0);
+        expect("unchanged observation",decisionKey(*p.core)==key,1);
+    });
+    scenario("diverse frontier",[&]{
+        std::vector<BeamNode> candidates;
+        for(int i=0;i<12;++i){
+            BeamNode node;
+            node.path.push_back(uint16_t(i));
+            node.rank[0]=100-i;
+            if(i==11)node.rank[1]=100;
+            if(i==10)node.rank[2]=50;
+            candidates.push_back(std::move(node));
+        }
+        const auto kept=retainDiverse(candidates,3);
+        expect("score",kept.at(0).path.at(0),0);
+        expect("setup",kept.at(1).path.at(0),11);
+        expect("actions",kept.at(2).path.at(0),10);
+    });
     return {{"assertions",tests.size()-before},{"scenarios",scenarios}};
 }
 } // namespace ExamMobile
